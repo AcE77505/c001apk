@@ -24,6 +24,8 @@ import com.zailinn.c001apk.data.CaptchaLog
 import com.zailinn.c001apk.data.HiddenLog
 import com.zailinn.c001apk.data.SettingsRepository
 import com.zailinn.c001apk.data.backupOptions
+import com.zailinn.c001apk.mcp.McpHttpServer
+import com.zailinn.c001apk.mcp.McpTools
 import com.zailinn.c001apk.semantic.SemanticConfig
 import com.zailinn.c001apk.semantic.SemanticModel
 import kotlinx.coroutines.CompletableDeferred
@@ -93,6 +95,7 @@ class AppContainer(
     }
     val semantic = SemanticModel(context, baseHttp, scope)
     val repository = CoolapkRepository(client, filter = ::contentFilter)
+    val mcpServer = McpHttpServer(McpTools(repository))
 
     internal fun contentFilter(): com.zailinn.c001apk.core.model.ContentFilter {
         val current = settings.current

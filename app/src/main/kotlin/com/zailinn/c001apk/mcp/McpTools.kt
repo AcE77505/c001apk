@@ -1,0 +1,341 @@
+package com.zailinn.c001apk.mcp
+
+import com.zailinn.c001apk.core.model.Datum
+import com.zailinn.c001apk.core.model.LoadResult
+import com.zailinn.c001apk.core.model.cursorLastId
+import com.zailinn.c001apk.core.net.HttpsUpgrade
+import com.zailinn.c001apk.core.net.CoolapkRepository
+import com.zailinn.c001apk.core.net.Page
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+
+internal data class McpTool(val name: String, val description: String, val schema: JsonObject)
+
+/** Read-only MCP tools backed by the same repository used by the app UI. */
+internal class McpTools(private val repository: CoolapkRepository) {
+    val definitions = listOf(
+        McpTool(
+            "get_post",
+            "获取动态正文、作者、时间、完整原始字段和图片链接。动态 ID 可从酷安链接 /feed/<id> 中取得。",
+            schema(
+                required = listOf("post_id"),
+                "post_id" to stringProperty("动态 ID"),
+            ),
+        ),
+        McpTool(
+            "get_comments",
+            "分页读取动态评论，包含评论正文、作者、时间和图片链接。使用 next_page 继续读取。",
+            schema(
+                required = listOf("post_id"),
+                "post_id" to stringProperty("动态 ID"),
+                "page" to intProperty("页码，从 1 开始；后续页使用返回的 next_page", minimum = 1, default = 1),
+                "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
+            ),
+        ),
+        McpTool(
+            "get_user",
+            "获取指定用户的公开资料。uid 是用户 ID，不是昵称。",
+            schema(required = listOf("uid"), "uid" to stringProperty("用户 ID")),
+        ),
+        McpTool(
+            "list_user_posts",
+            "分页列出指定用户发布的动态，不包含匿名内容。",
+            schema(
+                required = listOf("uid"),
+                "uid" to stringProperty("用户 ID"),
+                "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
+                "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
+            ),
+        ),
+        McpTool(
+            "get_topic",
+            "进入并读取话题资料。优先传话题名 tag；如果只有话题数字 ID，传 topic_id。",
+            schema(
+                required = emptyList(),
+                "tag" to stringProperty("话题名，例如 Android"),
+                "topic_id" to stringProperty("话题数字 ID；与 tag 二选一"),
+            ),
+        ),
+        McpTool(
+            "list_topic_posts",
+            "读取指定话题下最新发布的动态。可先调用 get_topic 获取话题 ID 和名称。",
+            schema(
+                required = listOf("topic_id", "title"),
+                "topic_id" to stringProperty("话题数字 ID"),
+                "title" to stringProperty("话题名称"),
+                "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
+                "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
+            ),
+        ),
+        McpTool(
+            "search_content",
+            "全局搜索酷安内容；不提供 within_topic 时为全局搜索。可搜索动态、数码、话题、用户、应用和游戏；动态还可筛选文章、酷图、评论、问答等类型。",
+            schema(
+                required = listOf("query"),
+                "query" to stringProperty("搜索关键词"),
+                "category" to enumProperty(
+                    "搜索类别；all 会跨动态、数码、话题、用户、应用和游戏搜索",
+                    listOf("all", "feed", "product", "feedTopic", "user", "apk", "game"),
+                    "all",
+                ),
+                "feed_type" to enumProperty(
+                    "动态类别筛选，仅 category=feed 时生效",
+                    listOf("all", "feed", "feedArticle", "picture", "comment", "rating", "answer", "question", "vote"),
+                    "all",
+                ),
+                "sort" to enumProperty(
+                    "排序方式",
+                    listOf("default", "dateline", "hot", "reply"),
+                    "default",
+                ),
+                "within_topic" to stringProperty("可选话题名；填写后仅在该话题范围内搜索"),
+                "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
+            ),
+        ),
+    )
+
+    suspend fun call(name: String, arguments: JsonObject): JsonObject {
+        return when (name) {
+            "get_post" -> {
+                val id = arguments.requiredString("post_id")
+                when (val result = repository.feedDetail(id, verify = false)) {
+                    is LoadResult.Success -> success(withImages(result.value))
+                    LoadResult.Empty -> successMessage("未找到该动态")
+                    is LoadResult.Error -> failure(result.message)
+                    LoadResult.Loading -> failure("动态仍在加载")
+                }
+            }
+            "get_comments" -> {
+                val id = arguments.requiredString("post_id")
+                val pageNumber = arguments.page()
+                val result = repository.feedRepliesWithoutPrompt(
+                    id,
+                    "lastupdate_desc",
+                    Page(pageNumber, lastItem = arguments.optionalString("last_item")),
+                ).result
+                listResult(result, pageNumber)
+            }
+            "get_user" -> {
+                val uid = arguments.requiredString("uid")
+                dataResult(repository.userSpace(uid, skipCaptcha = true))
+            }
+            "list_user_posts" -> {
+                val pageNumber = arguments.page()
+                listResult(
+                    repository.userFeed(
+                        arguments.requiredString("uid"),
+                        Page(pageNumber, lastItem = arguments.string("last_item")),
+                        includeTop = false,
+                        skipCaptcha = true,
+                    ),
+                    pageNumber,
+                )
+            }
+            "get_topic" -> {
+                val tag = arguments.optionalString("tag")
+                val id = arguments.optionalString("topic_id")
+                if (tag.isNullOrBlank() && id.isNullOrBlank()) {
+                    failure("必须提供 tag 或 topic_id")
+                } else {
+                    dataResult(repository.topicDetail(tag, id, skipCaptcha = true))
+                }
+            }
+            "list_topic_posts" -> {
+                val pageNumber = arguments.page()
+                listResult(
+                    repository.topicFeed(
+                        arguments.requiredString("topic_id"),
+                        arguments.requiredString("title"),
+                        Page(pageNumber, lastItem = arguments.optionalString("last_item")),
+                        skipCaptcha = true,
+                    ),
+                    pageNumber,
+                )
+            }
+            "search_content" -> search(arguments)
+            else -> failure("未知工具：$name")
+        }
+    }
+
+    private suspend fun search(arguments: JsonObject): JsonObject {
+        val query = arguments.requiredString("query")
+        val category = arguments.optionalString("category") ?: "all"
+        val feedType = arguments.optionalString("feed_type") ?: "all"
+        val sort = arguments.optionalString("sort") ?: "default"
+        require(category in SEARCH_CATEGORIES) { "不支持的搜索类别：$category" }
+        require(feedType in SEARCH_FEED_TYPES) { "不支持的动态类别：$feedType" }
+        require(sort in SEARCH_SORTS) { "不支持的排序方式：$sort" }
+        val topic = arguments.optionalString("within_topic").orEmpty()
+        val page = arguments.page()
+        val pageType = topic.takeIf { it.isNotBlank() }?.let { "tag" }
+        val pageParam = topic.takeIf { it.isNotBlank() }
+        val categories = if (category == "all") {
+            listOf("feed", "product", "feedTopic", "user", "apk", "game")
+        } else {
+            listOf(category)
+        }
+        val results = mutableListOf<Pair<String, LoadResult<List<Datum>>>>()
+        for (type in categories) {
+            val typeFilter = if (type == "feed") feedType else "all"
+            results += type to repository.search(
+                type,
+                typeFilter,
+                sort,
+                query,
+                0,
+                pageType,
+                pageParam,
+                Page(page),
+                skipCaptcha = true,
+            )
+        }
+        val errors = results.filter { it.second is LoadResult.Error }
+        val items = results.flatMap { (type, result) ->
+            (result as? LoadResult.Success)?.value.orEmpty().map { item ->
+                withImages(item).toMutableMap().apply { put("search_category", JsonPrimitive(type)) }.let(::JsonObject)
+            }
+        }
+        if (items.isEmpty() && errors.size == results.size) {
+            return failure(errors.joinToString("; ") { "${it.first}: ${(it.second as LoadResult.Error).message}" })
+        }
+        return success(buildJsonObject {
+            put("query", query)
+            put("scope", if (topic.isBlank()) "global" else "topic")
+            put("within_topic", topic)
+            put("page", page)
+            put("items", JsonArray(items))
+            put("categories", buildJsonArray { categories.forEach { add(JsonPrimitive(it)) } })
+            if (errors.isNotEmpty()) {
+                put("partial_errors", buildJsonArray {
+                    errors.forEach { (type, result) ->
+                        add(buildJsonObject {
+                            put("category", type)
+                            put("message", (result as LoadResult.Error).message)
+                        })
+                    }
+                })
+            }
+        })
+    }
+
+    private fun dataResult(result: LoadResult<Datum>): JsonObject = when (result) {
+        is LoadResult.Success -> success(withImages(result.value))
+        LoadResult.Empty -> successMessage("没有找到内容")
+        is LoadResult.Error -> failure(result.message)
+        LoadResult.Loading -> failure("内容仍在加载")
+    }
+
+    private fun listResult(result: LoadResult<List<Datum>>, page: Int): JsonObject = when (result) {
+        is LoadResult.Success -> {
+            val rows = result.value
+            success(buildJsonObject {
+                put("page", page)
+                put("items", JsonArray(rows.map(::withImages)))
+                put("count", rows.size)
+                put("next_page", if (rows.isEmpty()) JsonNull else JsonPrimitive(page + 1))
+                put("next_cursor", rows.cursorLastId?.let { JsonPrimitive(it) } ?: JsonNull)
+            })
+        }
+        LoadResult.Empty -> success(buildJsonObject {
+            put("page", page)
+            put("items", JsonArray(emptyList()))
+            put("count", 0)
+            put("next_page", JsonNull)
+            put("next_cursor", JsonNull)
+        })
+        is LoadResult.Error -> failure(result.message)
+        LoadResult.Loading -> failure("内容仍在加载")
+    }
+
+    private fun withImages(datum: Datum): JsonObject {
+        val images = buildList {
+            addAll(datum.mediaImages.map { it.sourceUrl })
+            if (isEmpty()) addAll(datum.picArr.mapNotNull(::secureImageUrl))
+            listOf("pic", "message_cover", "cover", "imageUrl", "image_url", "userAvatar", "logo", "icon").forEach { key ->
+                datum.string(key)?.let(::secureImageUrl)?.let(::add)
+            }
+        }.distinct()
+        return JsonObject(datum.json.toMutableMap().apply {
+            put("image_urls", JsonArray(images.map { JsonPrimitive(it) }))
+        })
+    }
+
+    private fun success(value: JsonElement) = toolResult(value, isError = false)
+    private fun successMessage(value: String) = success(buildJsonObject { put("message", value) })
+    private fun failure(message: String) = toolResult(buildJsonObject { put("error", message) }, isError = true)
+
+    private fun toolResult(value: JsonElement, isError: Boolean) = buildJsonObject {
+        put("content", buildJsonArray {
+            add(buildJsonObject {
+                put("type", "text")
+                put("text", value.toString())
+            })
+        })
+        put("structuredContent", value)
+        put("isError", isError)
+    }
+
+    private fun schema(required: List<String>, vararg properties: Pair<String, JsonObject>) = buildJsonObject {
+        put("type", "object")
+        put("properties", buildJsonObject { properties.forEach { (name, value) -> put(name, value) } })
+        put("required", JsonArray(required.map { JsonPrimitive(it) }))
+        put("additionalProperties", false)
+    }
+
+    private fun stringProperty(description: String) = buildJsonObject {
+        put("type", "string")
+        put("description", description)
+    }
+
+    private fun intProperty(description: String, minimum: Int, default: Int) = buildJsonObject {
+        put("type", "integer")
+        put("description", description)
+        put("minimum", minimum)
+        put("maximum", 1000)
+        put("default", default)
+    }
+
+    private fun enumProperty(description: String, values: List<String>, default: String) = buildJsonObject {
+        put("type", "string")
+        put("description", description)
+        put("enum", JsonArray(values.map { JsonPrimitive(it) }))
+        put("default", default)
+    }
+
+    private fun JsonObject.string(key: String) =
+        (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    private fun JsonObject.optionalString(key: String): String? {
+        if (!containsKey(key)) return null
+        return string(key) ?: throw IllegalArgumentException("$key 必须是字符串")
+    }
+
+    private fun JsonObject.requiredString(key: String): String =
+        string(key)?.takeIf(String::isNotBlank) ?: throw IllegalArgumentException("缺少必填参数：$key")
+
+    private fun JsonObject.page(): Int {
+        val value = when (val input = get("page")) {
+            null -> 1
+            is JsonPrimitive -> input.intOrNull ?: throw IllegalArgumentException("page 必须是整数")
+            else -> throw IllegalArgumentException("page 必须是整数")
+        }
+        require(value in 1..1000) { "page 必须在 1 到 1000 之间" }
+        return value
+    }
+
+    private fun secureImageUrl(value: String): String? =
+        if (value.startsWith("//")) "https:$value" else HttpsUpgrade.url(value)
+
+    private companion object {
+        val SEARCH_CATEGORIES = setOf("all", "feed", "product", "feedTopic", "user", "apk", "game")
+        val SEARCH_FEED_TYPES = setOf("all", "feed", "feedArticle", "picture", "comment", "rating", "answer", "question", "vote")
+        val SEARCH_SORTS = setOf("default", "dateline", "hot", "reply")
+    }
+}
