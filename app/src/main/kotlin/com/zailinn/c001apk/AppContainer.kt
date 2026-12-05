@@ -95,7 +95,7 @@ class AppContainer(
     }
     val semantic = SemanticModel(context, baseHttp, scope)
     val repository = CoolapkRepository(client, filter = ::contentFilter)
-    val mcpServer = McpHttpServer(McpTools(repository))
+    internal val mcpServer = McpHttpServer(McpTools(repository))
 
     internal fun contentFilter(): com.zailinn.c001apk.core.model.ContentFilter {
         val current = settings.current
