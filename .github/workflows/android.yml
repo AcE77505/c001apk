@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   build:
-    name: Tests and debug APK
+    name: Preview APK and tests
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -50,21 +50,21 @@ jobs:
           cmdline-tools-version: '16111833'
           log-accepted-android-sdk-licenses: false
           packages: 'platforms;android-37.0 build-tools;37.0.0'
-      - name: Protocol core and UI tests
-        run: ./gradlew --no-daemon :core:test :app:testDebugUnitTest
-      - name: Debug APK
-        run: ./gradlew --no-daemon :app:assembleDebug
+      - name: Build preview APK
+        run: ./gradlew --no-daemon :app:assemblePreview
       - name: Name artifact
         run: |
           version=$(sed -n 's/^c001apk.versionName=//p' gradle.properties | tr -d '\r')
           mkdir -p build/distribution
-          cp app/build/outputs/apk/debug/app-debug.apk "build/distribution/c001apk-$version-debug.apk"
+          cp app/build/outputs/apk/preview/app-preview.apk "build/distribution/c001apk-$version-preview.apk"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: c001apk-debug
+          name: c001apk-preview
           path: build/distribution/*.apk
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
+      - name: Protocol core and UI tests
+        run: ./gradlew --no-daemon :core:test :app:testDebugUnitTest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with:
