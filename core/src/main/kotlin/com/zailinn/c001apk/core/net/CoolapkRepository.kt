@@ -72,9 +72,21 @@ class CoolapkRepository(
     }
 
     /** With [hideFolded], category matches are left out rather than shown folded, as on the home tabs. */
-    suspend fun dataList(url: String, title: String, page: Page, subTitle: String = "", includeConfigCard: Boolean = false, hideFolded: Boolean = false) =
+    suspend fun dataList(
+        url: String,
+        title: String,
+        page: Page,
+        subTitle: String = "",
+        includeConfigCard: Boolean = false,
+        hideFolded: Boolean = false,
+        skipCaptcha: Boolean = false,
+    ) =
         list(includeConfigCard, hideFolded) {
-            client.get("$API/v6/page/dataList", listOf("url" to url, "title" to title, "subTitle" to subTitle) + page.query())
+            client.get(
+                "$API/v6/page/dataList",
+                listOf("url" to url, "title" to title, "subTitle" to subTitle) + page.query(),
+                skipCaptcha = skipCaptcha,
+            )
         }
 
     suspend fun dataListFromUrl(url: String, query: List<Pair<String, String>> = emptyList()) =
@@ -237,15 +249,15 @@ class CoolapkRepository(
         client.get("$API/v6/feed/replyList", subReplyQuery(id, page))
     }
 
-    suspend fun userFeed(uid: String, page: Page, includeTop: Boolean = true) = list {
+    suspend fun userFeed(uid: String, page: Page, includeTop: Boolean = true, skipCaptcha: Boolean = false) = list {
         client.get("$API/v6/user/feedList", listOf("uid" to uid) + page.query() + listOf(
             "showAnonymous" to "0", "isIncludeTop" to if (includeTop) "1" else "0", "showDoing" to "0",
-        ))
+        ), skipCaptcha = skipCaptcha)
     }
 
     suspend fun search(
         type: String, feedType: String, sort: String, keyword: String, isStrict: Int,
-        pageType: String?, pageParam: String?, page: Page,
+        pageType: String?, pageParam: String?, page: Page, skipCaptcha: Boolean = false,
     ) = list {
         client.get("$API/v6/search", buildList {
             add("type" to type); add("feedType" to feedType); add("sort" to sort)
@@ -254,7 +266,7 @@ class CoolapkRepository(
             pageParam?.takeIf { it.isNotEmpty() }?.let { add("pageParam" to it) }
             addAll(page.query())
             add("showAnonymous" to "-1")
-        })
+        }, skipCaptcha = skipCaptcha)
     }
 
     suspend fun coolPic(tag: String, type: String, page: Page) = list {
@@ -279,10 +291,11 @@ class CoolapkRepository(
 
     // region Details
 
-    suspend fun dataFromUrl(url: String, query: List<Pair<String, String>> = emptyList()) =
-        data { client.get(API + url, query) }
+    suspend fun dataFromUrl(url: String, query: List<Pair<String, String>> = emptyList(), skipCaptcha: Boolean = false) =
+        data { client.get(API + url, query, skipCaptcha = skipCaptcha) }
 
-    suspend fun userSpace(uid: String) = dataFromUrl("/v6/user/space", listOf("uid" to uid))
+    suspend fun userSpace(uid: String, skipCaptcha: Boolean = false) =
+        dataFromUrl("/v6/user/space", listOf("uid" to uid), skipCaptcha)
 
     /** An event page (/event/<id>): title, picture, sign-up deadline, rules and a sign-up link. */
     suspend fun eventDetail(id: String): LoadResult<Datum> =
@@ -292,17 +305,17 @@ class CoolapkRepository(
     suspend fun conversationAction(action: ConversationAction, ukey: String): ActionResult =
         getAction("/v6/message/${action.path}", listOf("ukey" to ukey))
 
-    suspend fun topicDetail(tag: String?, id: String?) = when {
-        !tag.isNullOrEmpty() -> dataFromUrl("/v6/topic/newTagDetail", listOf("tag" to tag))
-        !id.isNullOrEmpty() -> dataFromUrl("/v6/product/detail", listOf("id" to id))
+    suspend fun topicDetail(tag: String?, id: String?, skipCaptcha: Boolean = false) = when {
+        !tag.isNullOrEmpty() -> dataFromUrl("/v6/topic/newTagDetail", listOf("tag" to tag), skipCaptcha)
+        !id.isNullOrEmpty() -> dataFromUrl("/v6/product/detail", listOf("id" to id), skipCaptcha)
         else -> LoadResult.Error("缺少话题参数")
     }
 
     /** A topic's feeds, newest first: the "最新" option of its discussion tab. */
-    suspend fun topicFeed(id: String, title: String, page: Page): LoadResult<List<Datum>> {
+    suspend fun topicFeed(id: String, title: String, page: Page, skipCaptcha: Boolean = false): LoadResult<List<Datum>> {
         if (!Regex("^[0-9]+$").matches(id)) return LoadResult.Error("话题编号无效")
         val inner = "/topic/tagFeedList?id=$id&title=${URLEncoder.encode(title, "UTF-8")}&sortField=dateline_desc"
-        return dataList("/page?url=" + URLEncoder.encode(inner, "UTF-8"), title, page)
+        return dataList("/page?url=" + URLEncoder.encode(inner, "UTF-8"), title, page, skipCaptcha = skipCaptcha)
     }
 
     /** Resolve the video separately; API credentials never follow it to the CDN. */
