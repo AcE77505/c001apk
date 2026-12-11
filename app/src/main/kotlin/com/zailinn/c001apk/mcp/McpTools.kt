@@ -393,7 +393,6 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val fields = arguments.fields()
         // A known name skips the id lookup; without one the id is resolved first.
         val hint = arguments.optionalString("title")?.takeIf(String::isNotBlank)
-        var topic: Datum? = null
         val pageRequest = Page(page, lastItem = cursor)
         val results = mutableListOf<LoadResult<List<Datum>>>()
         var hintFeed: LoadResult<List<Datum>>? = null
@@ -417,19 +416,19 @@ internal class McpTools(private val repository: CoolapkRepository) {
         // The name must match the id: a misspelt title would otherwise come back
         // as an empty list, which reads as "this topic has no posts" rather than
         // as the wrong parameter it is.
-        when (val resolved = topicById(topicId)) {
+        val topic: Datum = when (val resolved = topicById(topicId)) {
             is LoadResult.Success -> {
                 if (resolved.value.entityType != "topic") {
                     return failure("ID $topicId 对应的不是话题（实体类型：${resolved.value.entityType ?: "未知"}）")
                 }
-                topic = resolved.value
+                resolved.value
             }
             LoadResult.Empty -> return topicFailure("没有找到话题 ID：$topicId", null, null, reason = "not_found")
             is LoadResult.Error -> return topicFailure(resolved.message, resolved.kind, resolved.errorCode)
             LoadResult.Loading -> return failure("话题仍在加载")
         }
 
-        val title = topic?.title?.takeIf(String::isNotBlank) ?: hint
+        val title = topic.title?.takeIf(String::isNotBlank) ?: hint
             ?: return failure("话题 ID $topicId 没有可用名称，无法读取动态")
         if (hint != null && !hint.equals(title, ignoreCase = true)) {
             return failure(
@@ -460,7 +459,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
             }
         }
 
-        val tab = topic?.list("tabList").orEmpty().firstOrNull { it.url?.contains("tagFeedList") == true }
+        val tab = topic.list("tabList").orEmpty().firstOrNull { it.url?.contains("tagFeedList") == true }
         val tabUrl = tab?.url
         if (!tabUrl.isNullOrBlank()) {
             results += repository.dataList(
