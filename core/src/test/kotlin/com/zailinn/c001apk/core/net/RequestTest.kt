@@ -39,6 +39,16 @@ class RequestTest {
     }
 
     @Test
+    fun topicSearchUsesTheTagSearchEndpoint() = runTest {
+        val h = Harness()
+        h.repo.topicSearch("142748")
+        val request = h.transport.requests.single()
+        assertEquals("/v6/feed/searchTag", request.url.encodedPath)
+        assertEquals("142748", request.url.queryParameter("q"))
+        assertEquals("1", request.url.queryParameter("page"))
+    }
+
+    @Test
     fun darkModeHeaderFollowsTheApp() {
         var dark = false
         val headers = CoolapkHeaders(SessionState(), { syntheticParams }, darkMode = { dark })

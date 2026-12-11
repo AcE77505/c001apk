@@ -118,9 +118,13 @@ class McpToolsTest {
                 "/v6/topic/newTagDetail" ->
                     """{"code":-5,"message":"话题不存在","data":null}"""
                 "/v6/topic/tagDetail" ->
-                    """{"data":{"id":"10190","entityType":"topic","title":"酷安"}}"""
+                    """{"code":-5,"message":"话题不存在","data":null}"""
+                "/v6/feed/searchTag" ->
+                    """{"data":[{"id":"10190","entityId":"10190","entityType":"topic","title":"酷安","tabList":[{"title":"讨论","url":"#/topic/tagFeedList?id=10190&title=酷安&sortField=dateline_desc"}]}]}"""
                 "/v6/topic/tagFeedList" ->
-                    """{"data":[{"id":"91","entityType":"feed","message":"话题动态"}]}"""
+                    """{"data":[]}"""
+                "/v6/page/dataList" ->
+                    """{"data":[{"id":"91","entityType":"feed","message":"${"x".repeat(600)}","replyRows":[{"message":"不应出现在动态摘要中"}]}]}"""
                 else -> """{"data":[]}"""
             }
         }
@@ -130,31 +134,37 @@ class McpToolsTest {
         val detailRequest = harness.requests.first()
         assertEquals("/v6/topic/newTagDetail", detailRequest.url.encodedPath)
         assertEquals("10190", detailRequest.url.queryParameter("tag"))
-        val fallbackRequest = harness.requests[1]
-        assertEquals("/v6/topic/tagDetail", fallbackRequest.url.encodedPath)
-        assertEquals("10190", fallbackRequest.url.queryParameter("tag"))
+        assertTrue(harness.requests.any { it.url.encodedPath == "/v6/feed/searchTag" && it.url.queryParameter("q") == "10190" })
 
         val posts = call(
             harness.server,
             "list_topic_posts",
             """{"topic_id":10190,"page":2,"last_item":"91"}""",
         )
+        val post = posts["structuredContent"]!!.jsonObject["items"]!!.jsonArray.single().jsonObject
         assertEquals(1, posts["structuredContent"]!!.jsonObject["count"]!!.jsonPrimitive.content.toInt())
-        val feedRequest = harness.requests.last()
-        assertEquals("/v6/topic/tagFeedList", feedRequest.url.encodedPath)
-        assertEquals("10190", feedRequest.url.queryParameter("tag"))
-        assertEquals("dateline_desc", feedRequest.url.queryParameter("listType"))
-        assertEquals("2", feedRequest.url.queryParameter("page"))
-        assertEquals("91", feedRequest.url.queryParameter("lastItem"))
+        assertEquals(501, post["message"]!!.jsonPrimitive.content.codePointCount(0, post["message"]!!.jsonPrimitive.content.length))
+        assertTrue("replyRows" !in post)
+        assertEquals("/v6/page/dataList", harness.requests.last().url.encodedPath)
+        val listUrl = harness.requests.last().url.queryParameter("url").orEmpty()
+        assertTrue(listUrl.contains("tagFeedList"))
+        assertTrue(listUrl.contains("id=10190"))
+        assertEquals("2", harness.requests.last().url.queryParameter("page"))
+        assertEquals("91", harness.requests.last().url.queryParameter("lastItem"))
+        val namedFeedRequest = harness.requests.first {
+            it.url.encodedPath == "/v6/topic/tagFeedList" && it.url.queryParameter("tag") == "酷安"
+        }
+        assertEquals("酷安", namedFeedRequest.url.queryParameter("tag"))
+        assertEquals("dateline_desc", namedFeedRequest.url.queryParameter("listType"))
     }
 
     @Test
     fun searchMapsAliasesResolvesTopicIdsAndDefaultsUnknownSort() = runBlocking {
         val harness = server { request ->
-            if (request.url.encodedPath.endsWith("/tagDetail")) {
-                """{"data":{"id":"5754","entityType":"topic","title":"小米18"}}"""
-            } else if (request.url.encodedPath.endsWith("/newTagDetail")) {
+            if (request.url.encodedPath.endsWith("/tagDetail") || request.url.encodedPath.endsWith("/newTagDetail")) {
                 """{"code":-5,"message":"话题不存在","data":null}"""
+            } else if (request.url.encodedPath.endsWith("/searchTag")) {
+                """{"data":[{"id":"5754","entityType":"topic","title":"小米18"}]}"""
             } else {
                 """{"data":[]}"""
             }
@@ -179,18 +189,72 @@ class McpToolsTest {
         assertEquals("tag", harness.requests.last().url.queryParameter("pageType"))
         assertEquals("小米18", harness.requests.last().url.queryParameter("pageParam"))
 
+        val selectedTopic = call(
+            harness.server,
+            "get_topic",
+            """{"tag":"小米18","entity_type":"topic"}""",
+        )
+        assertEquals(
+            "topic",
+            selectedTopic["structuredContent"]!!.jsonObject["entityType"]!!.jsonPrimitive.content,
+        )
+
         call(
             harness.server,
             "search_content",
             """{"query":"测试","category":"feed","feed_type":"article"}""",
         )
-        assertEquals("article", harness.requests.last().url.queryParameter("feedType"))
+        assertEquals("feedArticle", harness.requests.last().url.queryParameter("feedType"))
         call(
             harness.server,
             "search_content",
             """{"query":"测试","category":"feed","feed_type":"video"}""",
         )
         assertEquals("video", harness.requests.last().url.queryParameter("feedType"))
+    }
+
+    @Test
+    fun topicIdNotFoundAndProductIdsAreReportedInsteadOfLookingLikeEmptyTopics() = runBlocking {
+        val harness = server { request ->
+            when {
+                request.url.encodedPath.endsWith("/newTagDetail") ||
+                    request.url.encodedPath.endsWith("/tagDetail") ->
+                    """{"code":-5,"message":"话题不存在","data":null}"""
+                request.url.encodedPath.endsWith("/product/detail") ->
+                    """{"data":{"id":"5754","entityType":"product","title":"小米18"}}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "list_topic_posts", """{"topic_id":"5754"}""")
+        assertTrue(result["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(
+            result["structuredContent"]!!.jsonObject["error"]!!.jsonPrimitive.content
+                .contains("不是话题"),
+        )
+    }
+
+    @Test
+    fun topicIdCanReuseTheIdResolvedFromItsName() = runBlocking {
+        val harness = server { request ->
+            if (request.url.encodedPath.endsWith("/newTagDetail")) {
+                """{"data":{"id":"142748","entityType":"topic","title":"小米18点评有礼","tabList":[]}}"""
+            } else {
+                """{"data":[]}"""
+            }
+        }
+        val byName = call(harness.server, "get_topic", """{"tag":"小米18点评有礼"}""")
+        assertEquals(
+            "142748",
+            byName["structuredContent"]!!.jsonObject["id"]!!.jsonPrimitive.content,
+        )
+        val byId = call(harness.server, "get_topic", """{"topic_id":"142748"}""")
+        assertEquals(
+            "小米18点评有礼",
+            byId["structuredContent"]!!.jsonObject["title"]!!.jsonPrimitive.content,
+        )
+        assertTrue(harness.requests.any {
+            it.url.encodedPath.endsWith("/newTagDetail") && it.url.queryParameter("tag") == "小米18点评有礼"
+        })
     }
 
     @Test

@@ -80,8 +80,9 @@ class CoolapkRepository(
         includeConfigCard: Boolean = false,
         hideFolded: Boolean = false,
         skipCaptcha: Boolean = false,
+        applyContentFilter: Boolean = true,
     ) =
-        list(includeConfigCard, hideFolded) {
+        list(includeConfigCard, hideFolded, applyContentFilter) {
             client.get(
                 "$API/v6/page/dataList",
                 listOf("url" to url, "title" to title, "subTitle" to subTitle) + page.query(),
@@ -311,15 +312,43 @@ class CoolapkRepository(
         else -> LoadResult.Error("缺少话题参数")
     }
 
+    suspend fun topicSearch(query: String, page: Page = Page(), skipCaptcha: Boolean = false): LoadResult<List<Datum>> =
+        list(applyContentFilter = false) {
+            client.get("$API/v6/feed/searchTag", listOf("q" to query) + page.query(), skipCaptcha = skipCaptcha)
+        }
+
     suspend fun topicDetailById(id: String, skipCaptcha: Boolean = false): LoadResult<Datum> {
-        val result = topicDetail(id, null, skipCaptcha)
-        if (result !is LoadResult.Error || "错误码 -5" !in result.message) return result
-        return dataFromUrl("/v6/topic/tagDetail", listOf("tag" to id), skipCaptcha)
+        val detail = topicDetail(id, null, skipCaptcha)
+        if (detail is LoadResult.Success && detail.value.entityType == "topic") return detail
+        val legacy = dataFromUrl("/v6/topic/tagDetail", listOf("tag" to id), skipCaptcha)
+        if (legacy is LoadResult.Success && legacy.value.entityType == "topic") return legacy
+        val results = topicSearch(id, Page(), skipCaptcha)
+        if (results is LoadResult.Success) {
+            val match = results.value.firstOrNull {
+                it.entityType == "topic" && (it.id == id || it.entityId == id)
+            }
+            if (match != null) return LoadResult.Success(match)
+        }
+        val product = topicDetail(null, id, skipCaptcha)
+        if (product is LoadResult.Success && product.value.entityType == "product") return product
+        return when {
+            detail is LoadResult.Error && legacy is LoadResult.Error -> legacy
+            detail is LoadResult.Error -> detail
+            legacy is LoadResult.Error -> legacy
+            results is LoadResult.Error -> results
+            product is LoadResult.Error -> product
+            else -> LoadResult.Empty
+        }
     }
 
     /** A topic's feeds, newest first: the "最新" option of its discussion tab. */
-    suspend fun topicFeed(tag: String, page: Page, skipCaptcha: Boolean = false): LoadResult<List<Datum>> =
-        list {
+    suspend fun topicFeed(
+        tag: String,
+        page: Page,
+        skipCaptcha: Boolean = false,
+        applyContentFilter: Boolean = true,
+    ): LoadResult<List<Datum>> =
+        list(applyContentFilter = applyContentFilter) {
             client.get(
                 "$API/v6/topic/tagFeedList",
                 listOf("tag" to tag, "listType" to "dateline_desc") + page.query(),
@@ -608,13 +637,14 @@ class CoolapkRepository(
     private suspend fun list(
         includeConfigCard: Boolean = false,
         hideFolded: Boolean = false,
+        applyContentFilter: Boolean = true,
         request: suspend () -> ApiResponse,
     ): LoadResult<List<Datum>> {
         var verification: String? = null
         return try {
             val response = request()
             verification = response.captchaVerification
-            toList(readApiObject(response), includeConfigCard, hideFolded)
+            toList(readApiObject(response), includeConfigCard, hideFolded, applyContentFilter)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -622,7 +652,12 @@ class CoolapkRepository(
         }
     }
 
-    private suspend fun toList(body: JsonObject, includeConfigCard: Boolean = false, hideFolded: Boolean = false): LoadResult<List<Datum>> {
+    private suspend fun toList(
+        body: JsonObject,
+        includeConfigCard: Boolean = false,
+        hideFolded: Boolean = false,
+        applyContentFilter: Boolean = true,
+    ): LoadResult<List<Datum>> {
         val items = expandListCards((body["data"] as? JsonArray).orEmpty()).toList()
         synchronized(listCopies) {
             items.forEach { item -> item.id?.takeIf { item.entityType == "feed" }?.let { listCopies[it] = item } }
@@ -635,7 +670,7 @@ class CoolapkRepository(
                 // Cursor ids come from every known item, including blocked ones, so a
                 // fully blocked page still moves the next request forward.
                 val known = ContentFilter()
-                val shown = rules.apply(items, includeConfigCard)
+                val shown = if (applyContentFilter) rules.apply(items, includeConfigCard) else items
                 LoadResult.Success(DatumPage(
                     shown,
                     rawFirstId = items.firstOrNull { known.accepts(it, includeConfigCard) && it.id != null }?.id,

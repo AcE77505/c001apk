@@ -21,6 +21,8 @@ internal data class McpTool(val name: String, val description: String, val schem
 
 /** Read-only MCP tools backed by the same repository used by the app UI. */
 internal class McpTools(private val repository: CoolapkRepository) {
+    private val topicCache = linkedMapOf<String, Datum>()
+
     val definitions = listOf(
         McpTool(
             "get_post",
@@ -64,11 +66,12 @@ internal class McpTools(private val repository: CoolapkRepository) {
         ),
         McpTool(
             "get_topic",
-            "进入并读取话题资料。优先传话题名 tag；如果只有话题数字 ID，传 topic_id。",
+            "读取话题资料。优先传话题名 tag；如果只有话题数字 ID，传 topic_id。同名话题与数码产品有歧义时可指定 entity_type。",
             schema(
                 required = emptyList(),
                 "tag" to stringProperty("话题名，例如 Android"),
                 "topic_id" to identifierProperty("话题数字 ID；与 tag 二选一，支持字符串或数字"),
+                "entity_type" to enumProperty("同名结果的实体类型；auto 返回接口首个匹配项", listOf("topic", "product", "auto"), "auto"),
                 "raw" to booleanProperty("保留服务端完整字段；默认 false，仅返回便于阅读的常用字段"),
             ),
         ),
@@ -157,6 +160,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
                     ),
                     pageNumber,
                     arguments.raw(),
+                    summary = true,
                 )
             }
             "get_topic" -> {
@@ -165,23 +169,19 @@ internal class McpTools(private val repository: CoolapkRepository) {
                 if (tag.isNullOrBlank() && id.isNullOrBlank()) {
                     failure("必须提供 tag 或 topic_id")
                 } else if (tag.isNullOrBlank()) {
-                    dataResult(repository.topicDetailById(id!!, skipCaptcha = true), arguments.raw())
+                    val result = topicById(id!!)
+                    if (result is LoadResult.Success && result.value.entityType != "topic") {
+                        failure("ID $id 对应的不是话题（实体类型：${result.value.entityType ?: "未知"}）")
+                    } else {
+                        dataResult(result, arguments.raw())
+                    }
                 } else {
-                    dataResult(repository.topicDetail(tag, null, skipCaptcha = true), arguments.raw())
+                    val entityType = arguments.optionalString("entity_type") ?: "auto"
+                    require(entityType in TOPIC_ENTITY_TYPES) { "不支持的话题实体类型：$entityType" }
+                    dataResult(topicByTag(tag, entityType), arguments.raw())
                 }
             }
-            "list_topic_posts" -> {
-                val pageNumber = arguments.page()
-                listResult(
-                    repository.topicFeed(
-                        arguments.requiredIdentifier("topic_id"),
-                        Page(pageNumber, lastItem = arguments.optionalIdentifier("last_item")),
-                        skipCaptcha = true,
-                    ),
-                    pageNumber,
-                    arguments.raw(),
-                )
-            }
+            "list_topic_posts" -> listTopicPosts(arguments)
             "search_content" -> search(arguments)
             else -> failure("未知工具：$name")
         }
@@ -191,7 +191,8 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val query = arguments.requiredString("query")
         val requestedCategory = arguments.optionalString("category") ?: "all"
         val category = SEARCH_CATEGORY_ALIASES[requestedCategory] ?: requestedCategory
-        val feedType = arguments.optionalString("feed_type") ?: "all"
+        val requestedFeedType = arguments.optionalString("feed_type") ?: "all"
+        val feedType = SEARCH_FEED_TYPE_ALIASES[requestedFeedType] ?: requestedFeedType
         val requestedSort = arguments.optionalString("sort") ?: "default"
         val sort = requestedSort.takeIf { it in SEARCH_SORTS } ?: "default"
         require(category in SEARCH_CATEGORIES) { "不支持的搜索类别：$category" }
@@ -199,8 +200,11 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val topic = arguments.optionalString("within_topic").orEmpty()
         val page = arguments.page()
         val topicTitle = if (topic.isBlank()) "" else if (topic.all(Char::isDigit)) {
-            when (val result = repository.topicDetailById(topic, skipCaptcha = true)) {
-                is LoadResult.Success -> result.value.title.orEmpty()
+            when (val result = topicById(topic)) {
+                is LoadResult.Success -> {
+                    if (result.value.entityType != "topic") return failure("ID $topic 对应的不是话题")
+                    result.value.title.orEmpty()
+                }
                 is LoadResult.Error -> return failure(result.message)
                 LoadResult.Empty -> return failure("没有找到话题：$topic")
                 LoadResult.Loading -> return failure("话题仍在加载")
@@ -232,7 +236,9 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val raw = arguments.raw()
         val items = results.flatMap { (type, result) ->
             (result as? LoadResult.Success)?.value.orEmpty().map { item ->
-                render(item, raw).toMutableMap().apply { put("search_category", JsonPrimitive(type)) }.let(::JsonObject)
+                if (type == "feedTopic") rememberTopic(item)
+                render(item, raw, summary = true).toMutableMap()
+                    .apply { put("search_category", JsonPrimitive(type)) }.let(::JsonObject)
             }
         }
         if (items.isEmpty() && errors.size == results.size) {
@@ -258,6 +264,110 @@ internal class McpTools(private val repository: CoolapkRepository) {
         })
     }
 
+    private suspend fun topicByTag(tag: String, entityType: String): LoadResult<Datum> {
+        val result = repository.topicDetail(tag, null, skipCaptcha = true)
+        if (entityType == "auto") return result.also { if (it is LoadResult.Success) rememberTopic(it.value) }
+        if (result is LoadResult.Success && result.value.entityType == entityType) {
+            rememberTopic(result.value)
+            return result
+        }
+        if (entityType == "product") return if (result is LoadResult.Success) LoadResult.Empty else result
+        val matches = repository.topicSearch(tag, skipCaptcha = true)
+        if (matches is LoadResult.Success) {
+            val topic = matches.value.firstOrNull { it.entityType == "topic" && it.title.equals(tag, ignoreCase = true) }
+            if (topic != null) {
+                rememberTopic(topic)
+                return LoadResult.Success(topic)
+            }
+            return if (result is LoadResult.Error) result else LoadResult.Empty
+        }
+        return when {
+            result is LoadResult.Error -> result
+            matches is LoadResult.Error -> matches
+            else -> LoadResult.Empty
+        }
+    }
+
+    private suspend fun listTopicPosts(arguments: JsonObject): JsonObject {
+        val topicId = arguments.requiredIdentifier("topic_id")
+        val page = arguments.page()
+        val cursor = arguments.optionalIdentifier("last_item")
+        val raw = arguments.raw()
+        val topic = when (val result = topicById(topicId)) {
+            is LoadResult.Success -> result.value
+            LoadResult.Empty -> return failure("没有找到话题 ID：$topicId")
+            is LoadResult.Error -> return failure(result.message)
+            LoadResult.Loading -> return failure("话题仍在加载")
+        }
+        if (topic.entityType != "topic") {
+            return failure("ID $topicId 对应的不是话题（实体类型：${topic.entityType ?: "未知"}）")
+        }
+
+        val title = topic.title?.takeIf(String::isNotBlank)
+            ?: return failure("话题 ID $topicId 没有可用名称，无法读取动态")
+        val pageRequest = Page(page, lastItem = cursor)
+        val results = mutableListOf<LoadResult<List<Datum>>>()
+        results += repository.topicFeed(title, pageRequest, skipCaptcha = true, applyContentFilter = false)
+        val direct = results.last()
+        if (direct is LoadResult.Success && direct.value.isNotEmpty()) return listResult(direct, page, raw, summary = true)
+
+        if (topicId != title) {
+            results += repository.topicFeed(topicId, pageRequest, skipCaptcha = true, applyContentFilter = false)
+            val byId = results.last()
+            if (byId is LoadResult.Success && byId.value.isNotEmpty()) return listResult(byId, page, raw, summary = true)
+        }
+
+        val tab = topic.list("tabList").firstOrNull { it.url?.contains("tagFeedList") == true }
+        val tabUrl = tab?.url
+        if (!tabUrl.isNullOrBlank()) {
+            results += repository.dataList(
+                tabUrl,
+                tab.title.orEmpty().ifBlank { title },
+                pageRequest,
+                skipCaptcha = true,
+                applyContentFilter = false,
+            )
+            val pageData = results.last()
+            if (pageData is LoadResult.Success && pageData.value.isNotEmpty()) return listResult(pageData, page, raw, summary = true)
+        }
+
+        val errors = results.filterIsInstance<LoadResult.Error>()
+        return if (errors.size == results.size) {
+            failure(errors.joinToString("; ") { it.message })
+        } else {
+            listResult(LoadResult.Empty, page, raw)
+        }
+    }
+
+    private suspend fun topicById(id: String): LoadResult<Datum> {
+        val cached = synchronized(topicCache) { topicCache[id] }
+        if (cached != null) {
+            val title = cached.title?.takeIf(String::isNotBlank)
+            if (title != null && cached.list("tabList").isEmpty()) {
+                val detail = repository.topicDetail(title, null, skipCaptcha = true)
+                if (detail is LoadResult.Success && detail.value.entityType == "topic") {
+                    rememberTopic(detail.value)
+                    return LoadResult.Success(detail.value)
+                }
+            }
+            return LoadResult.Success(cached)
+        }
+        return repository.topicDetailById(id, skipCaptcha = true).also {
+            if (it is LoadResult.Success) rememberTopic(it.value)
+        }
+    }
+
+    private fun rememberTopic(topic: Datum) {
+        if (topic.entityType != "topic") return
+        val id = topic.id ?: topic.entityId ?: return
+        synchronized(topicCache) {
+            topicCache[id] = topic
+            if (topicCache.size > MAX_CACHED_TOPICS) {
+                topicCache.remove(topicCache.keys.first())
+            }
+        }
+    }
+
     private fun dataResult(result: LoadResult<Datum>, raw: Boolean = false): JsonObject = when (result) {
         is LoadResult.Success -> success(render(result.value, raw))
         LoadResult.Empty -> successMessage("没有找到内容")
@@ -265,12 +375,17 @@ internal class McpTools(private val repository: CoolapkRepository) {
         LoadResult.Loading -> failure("内容仍在加载")
     }
 
-    private fun listResult(result: LoadResult<List<Datum>>, page: Int, raw: Boolean = false): JsonObject = when (result) {
+    private fun listResult(
+        result: LoadResult<List<Datum>>,
+        page: Int,
+        raw: Boolean = false,
+        summary: Boolean = false,
+    ): JsonObject = when (result) {
         is LoadResult.Success -> {
             val rows = result.value
             success(buildJsonObject {
                 put("page", page)
-                put("items", JsonArray(rows.map { render(it, raw) }))
+                put("items", JsonArray(rows.map { render(it, raw, summary) }))
                 put("count", rows.size)
                 put("next_page", if (rows.isEmpty()) JsonNull else JsonPrimitive(page + 1))
                 put("next_cursor", rows.cursorLastId?.let { JsonPrimitive(it) } ?: JsonNull)
@@ -308,10 +423,27 @@ internal class McpTools(private val repository: CoolapkRepository) {
         })
     }
 
-    private fun render(datum: Datum, raw: Boolean): JsonObject {
+    private fun render(datum: Datum, raw: Boolean, summary: Boolean = false): JsonObject {
         val value = withImages(datum)
-        return if (raw) value else compact(value)
+        if (raw) return value
+        val compact = compact(value)
+        if (!summary) return compact
+        return JsonObject(compact.mapNotNull { (key, element) ->
+            if (key in SUMMARY_EXCLUDED_FIELDS) return@mapNotNull null
+            val maximum = when (key) {
+                "message" -> 500
+                "description", "intro" -> 300
+                else -> return@mapNotNull key to element
+            }
+            val text = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: return@mapNotNull key to element
+            key to JsonPrimitive(text.excerpt(maximum))
+        }.toMap())
     }
+
+    private fun String.excerpt(maxCodePoints: Int): String =
+        if (codePointCount(0, length) <= maxCodePoints) this
+        else substring(0, offsetByCodePoints(0, maxCodePoints)) + "…"
 
     private fun compact(value: JsonObject): JsonObject = JsonObject(value.mapNotNull { (key, element) ->
         if (key !in COMPACT_FIELDS) return@mapNotNull null
@@ -422,6 +554,12 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val SEARCH_CATEGORIES = setOf("all", "feed", "product", "feedTopic", "user", "apk", "game")
         val SEARCH_CATEGORY_ALIASES = mapOf("app" to "apk", "topic" to "feedTopic", "tag" to "feedTopic")
         val SEARCH_FEED_TYPES = setOf("all", "feed", "feedArticle", "article", "video", "picture", "comment", "rating", "answer", "question", "vote")
+        val SEARCH_FEED_TYPE_ALIASES = mapOf("article" to "feedArticle")
+        val TOPIC_ENTITY_TYPES = setOf("topic", "product", "auto")
+        const val MAX_CACHED_TOPICS = 256
+        val SUMMARY_EXCLUDED_FIELDS = setOf(
+            "pic", "picArr", "userInfo", "userAction", "replyRows", "relationRows", "configRows",
+        )
         val SEARCH_SORTS = setOf("default", "dateline", "hot", "reply")
         val COMPACT_FIELDS = setOf(
             "id", "entityId", "entityType", "entityTemplate", "type", "ftype", "feedType", "feedTypeName",
