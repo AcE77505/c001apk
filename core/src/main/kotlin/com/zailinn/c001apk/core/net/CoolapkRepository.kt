@@ -317,6 +317,16 @@ class CoolapkRepository(
             client.get("$API/v6/feed/searchTag", listOf("q" to query) + page.query(), skipCaptcha = skipCaptcha)
         }
 
+    /**
+     * A topic by its numeric id. Nothing in the official API takes a topic id
+     * directly: the id is only an internal key, so every attempt resolves it
+     * into something the name-based endpoints accept.
+     *
+     * An accepted answer must carry both the asked id and a topic entity. A
+     * different id is not final while another attempt is still unused, so a
+     * name lookup that lands on a similar topic does not stop the id from
+     * being resolved later.
+     */
     suspend fun topicDetailById(id: String, skipCaptcha: Boolean = false): LoadResult<Datum> {
         if (!id.matches(Regex("^[0-9]+$"))) return LoadResult.Error("话题 ID 必须是数字")
         val errors = mutableListOf<LoadResult.Error>()
@@ -348,6 +358,24 @@ class CoolapkRepository(
         if (product is LoadResult.Success && product.value.entityType == "product" && matchesId(product.value)) return product
         if (product is LoadResult.Success && product.value.entityType == "product") mismatchedId = true
         record(product)
+
+        // The tag detail endpoint also accepts the id on some deployments.
+        val byId = dataFromUrl("/v6/topic/tagDetail", listOf("id" to id), skipCaptcha)
+        if (byId is LoadResult.Success && byId.value.entityType == "topic" && matchesId(byId.value)) return byId
+        if (byId is LoadResult.Success && byId.value.entityType == "topic") mismatchedId = true
+        record(byId)
+
+        // Last resort: a feed published inside the topic carries its name in
+        // `turl` ("/t/<name>"), so the id can be turned back into a name and
+        // resolved through the ordinary tag endpoint.
+        val name = topicNameFromFeed(id, skipCaptcha)
+        if (name != null) {
+            val resolved = topicDetail(name, null, skipCaptcha)
+            if (resolved is LoadResult.Success && resolved.value.entityType == "topic" && matchesId(resolved.value)) {
+                return resolved
+            }
+            record(resolved)
+        }
         return errors.firstOrNull {
             it.errorCode?.substringBefore(" · ") == "-3" || it.kind != ApiFailureKind.Business
         } ?: if (mismatchedId) {
@@ -355,6 +383,23 @@ class CoolapkRepository(
         } else {
             errors.firstOrNull() ?: LoadResult.Empty
         }
+    }
+
+    /** The topic name that a feed published inside topic [id] points at, if any. */
+    private suspend fun topicNameFromFeed(id: String, skipCaptcha: Boolean): String? {
+        val feeds = list(applyContentFilter = false) {
+            client.get(
+                "$API/v6/topic/tagFeedList",
+                listOf("id" to id, "listType" to "dateline_desc", "page" to "1"),
+                skipCaptcha = skipCaptcha,
+            )
+        }
+        val items = (feeds as? LoadResult.Success)?.value ?: return null
+        return items.asSequence()
+            .flatMap { item -> sequenceOf(item.string("turl"), item.string("url")).filterNotNull() }
+            .mapNotNull { link -> Regex("^/t/([^/?#]+)").find(link)?.groupValues?.get(1) }
+            .mapNotNull { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            .firstOrNull { it.isNotBlank() && !it.matches(Regex("^[0-9]+$")) }
     }
 
     /** A topic's feeds, newest first: the "最新" option of its discussion tab. */

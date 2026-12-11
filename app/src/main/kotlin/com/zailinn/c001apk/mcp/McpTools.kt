@@ -4,8 +4,9 @@ import com.zailinn.c001apk.core.model.Datum
 import com.zailinn.c001apk.core.model.DatumPage
 import com.zailinn.c001apk.core.model.LoadResult
 import com.zailinn.c001apk.core.model.cursorLastId
-import com.zailinn.c001apk.core.net.HttpsUpgrade
+import com.zailinn.c001apk.core.net.ApiFailureKind
 import com.zailinn.c001apk.core.net.CoolapkRepository
+import com.zailinn.c001apk.core.net.HttpsUpgrade
 import com.zailinn.c001apk.core.net.Page
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -84,6 +85,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
                 "topic_id" to identifierProperty("话题数字 ID；支持字符串或数字"),
                 "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
                 "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
+                "fields" to fieldsProperty(),
                 "raw" to booleanProperty("保留服务端完整字段；默认 false，仅返回便于阅读的常用字段"),
             ),
         ),
@@ -116,6 +118,11 @@ internal class McpTools(private val repository: CoolapkRepository) {
     )
 
     suspend fun call(name: String, arguments: JsonObject): JsonObject {
+        definitions.firstOrNull { it.name == name }?.let { tool ->
+            val known = (tool.schema["properties"] as? JsonObject)?.keys.orEmpty()
+            val unknown = arguments.keys - known
+            require(unknown.isEmpty()) { "不支持的参数：${unknown.joinToString("、")}；可用参数：${known.joinToString("、")}" }
+        }
         return when (name) {
             "get_post" -> {
                 val id = arguments.requiredIdentifier("post_id")
@@ -174,16 +181,25 @@ internal class McpTools(private val repository: CoolapkRepository) {
                         failure("topic_id 必须是数字 ID；话题名称请使用 tag")
                     } else {
                         val result = topicById(id)
-                        if (result is LoadResult.Success && result.value.entityType != "topic") {
-                            failure("ID $id 对应的不是话题（实体类型：${result.value.entityType ?: "未知"}）")
-                        } else {
-                            dataResult(result, arguments.raw())
+                        when {
+                            result is LoadResult.Success && result.value.entityType != "topic" ->
+                                failure("ID $id 对应的不是话题（实体类型：${result.value.entityType ?: "未知"}）")
+                            result is LoadResult.Error ->
+                                topicFailure(result.message, result.kind, result.errorCode)
+                            else -> dataResult(result, arguments.raw())
                         }
                     }
                 } else {
                     val entityType = arguments.optionalString("entity_type") ?: "auto"
                     require(entityType in TOPIC_ENTITY_TYPES) { "不支持的话题实体类型：$entityType" }
-                    dataResult(topicByTag(tag, entityType), arguments.raw())
+                    val resolved = topicByTag(tag, entityType)
+                    if (entityType == "auto" && resolved is LoadResult.Success) {
+                        topicResultWithCandidates(resolved, tag, arguments.raw())
+                    } else if (resolved is LoadResult.Error) {
+                        topicFailure(resolved.message, resolved.kind, resolved.errorCode)
+                    } else {
+                        dataResult(resolved, arguments.raw())
+                    }
                 }
             }
             "list_topic_posts" -> listTopicPosts(arguments)
@@ -210,7 +226,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
                     if (result.value.entityType != "topic") return failure("ID $topic 对应的不是话题")
                     result.value.title.orEmpty()
                 }
-                is LoadResult.Error -> return failure(result.message)
+                is LoadResult.Error -> return topicFailure(result.message, result.kind, result.errorCode)
                 LoadResult.Empty -> return failure("没有找到话题：$topic")
                 LoadResult.Loading -> return failure("话题仍在加载")
             }
@@ -281,6 +297,39 @@ internal class McpTools(private val repository: CoolapkRepository) {
         })
     }
 
+    /**
+     * The first match under `auto` may be a product while a same-named topic
+     * exists. The answer keeps that match but lists the alternatives, so the
+     * caller does not have to retry with entity_type to learn them.
+     */
+    private suspend fun topicResultWithCandidates(result: LoadResult.Success<Datum>, tag: String, raw: Boolean): JsonObject {
+        val rendered = render(result.value, raw)
+        val sameNamed = (repository.topicSearch(tag, skipCaptcha = true) as? LoadResult.Success)
+            ?.value.orEmpty()
+            .filter { it.title.equals(tag, ignoreCase = true) }
+        val candidates = sameNamed
+            .mapNotNull { item ->
+                val id = item.id ?: item.entityId ?: return@mapNotNull null
+                buildJsonObject {
+                    put("id", id)
+                    item.title?.let { put("title", it) }
+                    item.entityType?.let { put("entity_type", it) }
+                }
+            }
+        // Ambiguous when a same-named rival exists, or when the first match is
+        // not even a topic while a topic of that name does exist.
+        val ambiguous = candidates.size > 1 ||
+            (result.value.entityType != "topic" && sameNamed.any { it.entityType == "topic" })
+        if (!ambiguous) return success(rendered)
+        return success(
+            buildJsonObject {
+                rendered.forEach { (key, value) -> put(key, value) }
+                put("resolved_id", result.value.id ?: result.value.entityId ?: "")
+                put("candidates", JsonArray(candidates))
+            },
+        )
+    }
+
     private suspend fun topicByTag(tag: String, entityType: String): LoadResult<Datum> {
         val result = repository.topicDetail(tag, null, skipCaptcha = true)
         val exactName = (result as? LoadResult.Success)?.value?.title.equals(tag, ignoreCase = true)
@@ -316,10 +365,11 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val page = arguments.page()
         val cursor = arguments.optionalIdentifier("last_item")
         val raw = arguments.raw()
+        val fields = arguments.fields()
         val topic = when (val result = topicById(topicId)) {
             is LoadResult.Success -> result.value
             LoadResult.Empty -> return failure("没有找到话题 ID：$topicId")
-            is LoadResult.Error -> return failure(result.message)
+            is LoadResult.Error -> return topicFailure(result.message, result.kind, result.errorCode)
             LoadResult.Loading -> return failure("话题仍在加载")
         }
         if (topic.entityType != "topic") {
@@ -332,12 +382,16 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val results = mutableListOf<LoadResult<List<Datum>>>()
         results += repository.topicFeed(title, pageRequest, skipCaptcha = true, applyContentFilter = false)
         val direct = results.last()
-        if (direct is LoadResult.Success && direct.value.isNotEmpty()) return topicPostListResult(direct, page, raw)
+        if (direct is LoadResult.Success && direct.value.isNotEmpty()) {
+            return topicPostListResult(direct, page, raw, fields)
+        }
 
         if (topicId != title) {
             results += repository.topicFeed(topicId, pageRequest, skipCaptcha = true, applyContentFilter = false)
             val byId = results.last()
-            if (byId is LoadResult.Success && byId.value.isNotEmpty()) return topicPostListResult(byId, page, raw)
+            if (byId is LoadResult.Success && byId.value.isNotEmpty()) {
+                return topicPostListResult(byId, page, raw, fields)
+            }
         }
 
         val tab = topic.list("tabList").firstOrNull { it.url?.contains("tagFeedList") == true }
@@ -351,7 +405,9 @@ internal class McpTools(private val repository: CoolapkRepository) {
                 applyContentFilter = false,
             )
             val pageData = results.last()
-            if (pageData is LoadResult.Success && pageData.value.isNotEmpty()) return topicPostListResult(pageData, page, raw)
+            if (pageData is LoadResult.Success && pageData.value.isNotEmpty()) {
+                return topicPostListResult(pageData, page, raw, fields)
+            }
         }
 
         val errors = results.filterIsInstance<LoadResult.Error>()
@@ -398,7 +454,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
     private fun dataResult(result: LoadResult<Datum>, raw: Boolean = false): JsonObject = when (result) {
         is LoadResult.Success -> success(render(result.value, raw))
         LoadResult.Empty -> successMessage("没有找到内容")
-        is LoadResult.Error -> failure(result.message)
+        is LoadResult.Error -> topicFailure(result.message, result.kind, result.errorCode)
         LoadResult.Loading -> failure("内容仍在加载")
     }
 
@@ -408,12 +464,13 @@ internal class McpTools(private val repository: CoolapkRepository) {
         raw: Boolean = false,
         summary: Boolean = false,
         continueOnEmpty: Boolean = false,
+        fields: Set<String>? = null,
     ): JsonObject = when (result) {
         is LoadResult.Success -> {
             val rows = result.value
             success(buildJsonObject {
                 put("page", page)
-                put("items", JsonArray(rows.map { render(it, raw, summary) }))
+                put("items", JsonArray(rows.map { render(it, raw, summary, fields) }))
                 put("count", rows.size)
                 put("next_page", if (rows.isEmpty() && !continueOnEmpty) JsonNull else JsonPrimitive(page + 1))
                 put("next_cursor", rows.cursorLastId?.let { JsonPrimitive(it) } ?: JsonNull)
@@ -434,6 +491,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
         result: LoadResult.Success<List<Datum>>,
         page: Int,
         raw: Boolean,
+        fields: Set<String>? = null,
     ): JsonObject {
         val items = result.value.filterNot { it.entityType == "card" }
         val filtered = DatumPage(items, items.firstOrNull()?.id, items.lastOrNull()?.id)
@@ -443,6 +501,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
             raw,
             summary = true,
             continueOnEmpty = true,
+            fields = fields,
         )
     }
 
@@ -467,15 +526,25 @@ internal class McpTools(private val repository: CoolapkRepository) {
         })
     }
 
-    private fun render(datum: Datum, raw: Boolean, summary: Boolean = false): JsonObject {
+    private fun render(
+        datum: Datum,
+        raw: Boolean,
+        summary: Boolean = false,
+        fields: Set<String>? = null,
+    ): JsonObject {
         val value = withImages(datum)
         if (raw) return value
-        val compact = compact(value)
+        val compact = normalized(compact(value))
         if (!summary) return compact
+        val wanted = fields ?: SUMMARY_FIELDS
         return JsonObject(compact.mapNotNull { (key, element) ->
-            if (key !in SUMMARY_FIELDS) return@mapNotNull null
+            if (key !in wanted) return@mapNotNull null
+            if (key == "image_urls") {
+                val first = (element as? JsonArray)?.firstOrNull() ?: return@mapNotNull null
+                return@mapNotNull key to JsonArray(listOf(first))
+            }
             val maximum = when (key) {
-                "message" -> 500
+                "message" -> SUMMARY_MESSAGE_CHARS
                 else -> return@mapNotNull key to element
             }
             val text = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -488,6 +557,21 @@ internal class McpTools(private val repository: CoolapkRepository) {
         if (codePointCount(0, length) <= maxCodePoints) this
         else substring(0, offsetByCodePoints(0, maxCodePoints)) + "…"
 
+    /**
+     * The same field arrives as a string in one endpoint and a number in
+     * another, so counters are normalised to numbers once here instead of
+     * making every caller parse two shapes.
+     */
+    private fun normalized(value: JsonObject): JsonObject = JsonObject(value.mapValues { (key, element) ->
+        if (key in NUMERIC_FIELDS) numeric(element) else element
+    })
+
+    private fun numeric(element: JsonElement): JsonElement {
+        val text = (element as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return element
+        if (!text.matches(Regex("^[0-9]+$"))) return element
+        return text.toLongOrNull()?.let(::JsonPrimitive) ?: element
+    }
+
     private fun compact(value: JsonObject): JsonObject = JsonObject(value.mapNotNull { (key, element) ->
         if (key !in COMPACT_FIELDS) return@mapNotNull null
         key to when (element) {
@@ -499,9 +583,42 @@ internal class McpTools(private val repository: CoolapkRepository) {
         }
     }.toMap())
 
+    /**
+     * A failed topic lookup, split by what the caller can do about it:
+     * a topic that is missing stays missing, a temporary server code deserves a
+     * retry, and an id that resolved to another topic is a naming ambiguity.
+     */
+    private fun topicFailure(message: String, kind: ApiFailureKind?, errorCode: String? = null) = failure(
+        buildJsonObject {
+            put("error", message)
+            put("reason", topicReason(message, errorCode))
+            put("retryable", topicRetryable(kind, errorCode))
+            if (errorCode != null) put("error_code", errorCode)
+        },
+    )
+
+    private fun topicReason(message: String, errorCode: String?): String {
+        val code = errorCode?.substringBefore(" · ")
+        return when {
+            code == "-3" || message.contains("暂不可用") -> "unavailable"
+            message.contains("返回了其他 ID") -> "ambiguous"
+            code == "-5" || message.contains("不存在") -> "not_found"
+            else -> "failed"
+        }
+    }
+
+    private fun topicRetryable(kind: ApiFailureKind?, errorCode: String?): Boolean {
+        val code = errorCode?.substringBefore(" · ")
+        if (code == "-5") return false
+        if (code == "-3") return true
+        return kind != null && kind != ApiFailureKind.Business
+    }
+
     private fun success(value: JsonElement) = toolResult(value, isError = false)
     private fun successMessage(value: String) = success(buildJsonObject { put("message", value) })
-    private fun failure(message: String) = toolResult(buildJsonObject { put("error", message) }, isError = true)
+    private fun failure(message: String) = failure(buildJsonObject { put("error", message) })
+
+    private fun failure(payload: JsonObject) = toolResult(payload, isError = true)
 
     private fun toolResult(value: JsonElement, isError: Boolean) = buildJsonObject {
         put("content", buildJsonArray {
@@ -524,6 +641,12 @@ internal class McpTools(private val repository: CoolapkRepository) {
     private fun stringProperty(description: String) = buildJsonObject {
         put("type", "string")
         put("description", description)
+    }
+
+    private fun fieldsProperty() = buildJsonObject {
+        put("type", "array")
+        put("description", "可选，指定返回的字段名；不传则返回默认摘要字段。summary 模式下正文会被截断，图片仅保留首张")
+        put("items", buildJsonObject { put("type", "string") })
     }
 
     private fun booleanProperty(description: String) = buildJsonObject {
@@ -580,6 +703,20 @@ internal class McpTools(private val repository: CoolapkRepository) {
             ?: throw IllegalArgumentException("$key 必须是字符串或数字")
     }
 
+    /** An optional projection; unknown names are rejected rather than silently ignored. */
+    private fun JsonObject.fields(): Set<String>? {
+        val value = get("fields") ?: return null
+        val array = value as? JsonArray ?: throw IllegalArgumentException("fields 必须是字符串数组")
+        val names = array.map {
+            (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content
+                ?: throw IllegalArgumentException("fields 必须是字符串数组")
+        }
+        val unknown = names.filterNot { it in AVAILABLE_FIELDS }
+        require(unknown.isEmpty()) { "不支持的字段：${unknown.joinToString("、")}；可用字段：${AVAILABLE_FIELDS.joinToString("、")}" }
+        require(names.isNotEmpty()) { "fields 不能为空；不传则返回默认摘要字段" }
+        return names.toSet()
+    }
+
     private fun JsonObject.page(): Int {
         val value = when (val input = get("page")) {
             null -> 1
@@ -600,6 +737,20 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val SEARCH_FEED_TYPE_ALIASES = mapOf("article" to "feedArticle")
         val TOPIC_ENTITY_TYPES = setOf("topic", "product", "auto")
         const val MAX_CACHED_TOPICS = 256
+        const val SUMMARY_MESSAGE_CHARS = 200
+        /** Counters that some endpoints send as a string. */
+        val NUMERIC_FIELDS = setOf(
+            "id", "entityId", "dateline", "lastupdate", "likenum", "replynum", "favnum",
+            "forwardnum", "share_num", "commentnum", "follow_num", "fannum", "followingnum",
+            "viewnum", "level", "experience",
+        )
+        /** Everything a caller may ask for in `fields`. */
+        val AVAILABLE_FIELDS = setOf(
+            "id", "entityId", "entityType", "title", "message_title", "message", "description",
+            "username", "displayUsername", "userAvatar", "dateline", "dateline_text", "url",
+            "likenum", "replynum", "favnum", "forwardnum", "share_num", "commentnum",
+            "image_urls", "pic", "picArr", "ttitle", "turl", "device_title", "replynum_txt",
+        )
         val SUMMARY_FIELDS = setOf(
             "id", "entityId", "entityType", "title", "message", "username", "displayUsername",
             "dateline_text", "likenum", "replynum", "image_urls", "url",

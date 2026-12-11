@@ -12,6 +12,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -145,7 +146,9 @@ class McpToolsTest {
         assertEquals(1, posts["structuredContent"]!!.jsonObject["count"]!!.jsonPrimitive.content.toInt())
         assertEquals(3, posts["structuredContent"]!!.jsonObject["next_page"]!!.jsonPrimitive.content.toInt())
         assertEquals("91", posts["structuredContent"]!!.jsonObject["next_cursor"]!!.jsonPrimitive.content)
-        assertEquals(501, post["message"]!!.jsonPrimitive.content.codePointCount(0, post["message"]!!.jsonPrimitive.content.length))
+        val message = post["message"]!!.jsonPrimitive.content
+        assertEquals(201, message.codePointCount(0, message.length))
+        assertTrue(message.endsWith("…"))
         assertTrue("replyRows" !in post)
         assertTrue("device_title" !in post)
         assertTrue("targetRow" !in post)
@@ -377,5 +380,141 @@ class McpToolsTest {
         assertTrue(structured["next_page"] === JsonNull)
         assertEquals(1, harness.requests.size)
         assertEquals("/v6/feed/detail", harness.requests.single().url.encodedPath)
+    }
+
+    @Test
+    fun topicIdIsResolvedByNameHarvestedFromItsOwnFeeds() = runBlocking {
+        val harness = server { request ->
+            when {
+                request.url.encodedPath == "/v6/topic/newTagDetail" &&
+                    request.url.queryParameter("tag") == "108439" ->
+                    """{"code":-5,"message":"话题不存在","data":null}"""
+                request.url.encodedPath == "/v6/topic/tagDetail" ->
+                    """{"code":-5,"message":"话题不存在","data":null}"""
+                request.url.encodedPath == "/v6/feed/searchTag" ->
+                    """{"data":[]}"""
+                request.url.encodedPath == "/v6/product/detail" ->
+                    """{"code":-5,"message":"产品不存在","data":null}"""
+                request.url.encodedPath == "/v6/topic/tagFeedList" && request.url.queryParameter("id") == "108439" ->
+                    """{"data":[{"id":"1","entityType":"feed","turl":"/t/%E6%91%84%E5%BD%B1"}]}"""
+                request.url.encodedPath == "/v6/topic/tagFeedList" && request.url.queryParameter("tag") == "摄影" ->
+                    """{"data":[]}"""
+                request.url.encodedPath == "/v6/topic/newTagDetail" && request.url.queryParameter("tag") == "摄影" ->
+                    """{"data":{"id":"108439","entityType":"topic","title":"摄影"}}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "get_topic", """{"topic_id":"108439"}""")
+        assertFalse(result["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals("摄影", result["structuredContent"]!!.jsonObject["title"]!!.jsonPrimitive.content)
+        assertTrue(harness.requests.any {
+            it.url.encodedPath == "/v6/topic/tagFeedList" && it.url.queryParameter("id") == "108439"
+        })
+    }
+
+    @Test
+    fun topicFailuresSayWhetherTheCallerShouldRetry() = runBlocking {
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" -> """{"code":-3,"message":"话题暂不可用","data":null}"""
+                "/v6/topic/tagDetail" -> """{"code":-3,"message":"话题暂不可用","data":null}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "get_topic", """{"topic_id":"108439"}""")
+        assertTrue(result["isError"]!!.jsonPrimitive.content.toBoolean())
+        val structured = result["structuredContent"]!!.jsonObject
+        assertTrue(structured["retryable"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals("unavailable", structured["reason"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun missingTopicIsNotRetryableAndAmbiguitySaysSo() = runBlocking {
+        val missing = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" -> """{"code":-5,"message":"话题不存在","data":null}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val notFound = call(missing.server, "get_topic", """{"topic_id":"123456"}""")
+        val notFoundBody = notFound["structuredContent"]!!.jsonObject
+        assertFalse(notFoundBody["retryable"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals("not_found", notFoundBody["reason"]!!.jsonPrimitive.content)
+
+        val ambiguous = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" ->
+                    """{"data":{"id":"12026","entityType":"topic","title":"123456"}}"""
+                "/v6/topic/tagDetail" -> """{"code":-5,"message":"话题不存在","data":null}"""
+                "/v6/feed/searchTag" ->
+                    """{"data":[{"id":"12026","entityType":"topic","title":"123456"}]}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val guessed = call(ambiguous.server, "get_topic", """{"topic_id":"123456"}""")
+        val guessedBody = guessed["structuredContent"]!!.jsonObject
+        assertEquals("ambiguous", guessedBody["reason"]!!.jsonPrimitive.content)
+        assertFalse(guessedBody["retryable"]!!.jsonPrimitive.content.toBoolean())
+    }
+
+    @Test
+    fun autoTopicLookupListsSameNamedCandidates() = runBlocking {
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" ->
+                    """{"data":{"id":"5754","entityType":"product","title":"小米18"}}"""
+                "/v6/feed/searchTag" ->
+                    """{"data":[{"id":"5754","entityType":"product","title":"小米18"},{"id":"29199","entityType":"topic","title":"小米18"}]}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "get_topic", """{"tag":"小米18"}""")
+        assertFalse(result["isError"]!!.jsonPrimitive.content.toBoolean())
+        val structured = result["structuredContent"]!!.jsonObject
+        assertEquals("5754", structured["resolved_id"]!!.jsonPrimitive.content)
+        val candidates = structured["candidates"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(setOf("5754", "29199"), candidates.map { it["id"]!!.jsonPrimitive.content }.toSet())
+        assertTrue(candidates.any { it["entity_type"]!!.jsonPrimitive.content == "topic" })
+    }
+
+    @Test
+    fun countersAreNumbersAndUnknownArgumentsAreRejected() = runBlocking {
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" ->
+                    """{"data":{"id":"10190","entityType":"topic","title":"酷安"}}"""
+                "/v6/topic/tagFeedList" ->
+                    """{"data":[{"id":"91","entityType":"feed","message":"正文","likenum":"3","replynum":"2"}]}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val posts = call(harness.server, "list_topic_posts", """{"topic_id":"10190"}""")
+        val post = posts["structuredContent"]!!.jsonObject["items"]!!.jsonArray.single().jsonObject
+        assertEquals(3, post["likenum"]!!.jsonPrimitive.int)
+        assertEquals(2, post["replynum"]!!.jsonPrimitive.int)
+
+        val rejected = call(harness.server, "list_topic_posts", """{"topic_id":"10190","title":"酷安"}""")
+        assertTrue(rejected["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(rejected["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content.contains("不支持的参数"))
+    }
+
+    @Test
+    fun fieldsSelectsAnExplicitProjectionAndKeepsOnlyTheFirstImage() = runBlocking {
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" ->
+                    """{"data":{"id":"10190","entityType":"topic","title":"酷安"}}"""
+                "/v6/topic/tagFeedList" ->
+                    """{"data":[{"id":"91","entityType":"feed","message":"正文","username":"作者","likenum":"3","picArr":["https://image.coolapk.com/a.jpg","https://image.coolapk.com/b.jpg"]}]}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val posts = call(harness.server, "list_topic_posts", """{"topic_id":"10190","fields":["id","likenum","image_urls"]}""")
+        val post = posts["structuredContent"]!!.jsonObject["items"]!!.jsonArray.single().jsonObject
+        assertEquals(setOf("id", "likenum", "image_urls"), post.keys)
+        assertEquals(1, post["image_urls"]!!.jsonArray.size)
+
+        val invalid = call(harness.server, "list_topic_posts", """{"topic_id":"10190","fields":["nope"]}""")
+        assertTrue(invalid["isError"]!!.jsonPrimitive.content.toBoolean())
     }
 }
