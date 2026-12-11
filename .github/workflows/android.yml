@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   build:
-    name: Preview APK and tests
+    name: Unsigned APK and tests
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -50,16 +50,24 @@ jobs:
           cmdline-tools-version: '16111833'
           log-accepted-android-sdk-licenses: false
           packages: 'platforms;android-37.0 build-tools;37.0.0'
-      - name: Build preview APK
-        run: ./gradlew --no-daemon :app:assemblePreview
+      - name: Build unsigned APK
+        run: ./gradlew --no-daemon :app:assembleUnsigned
       - name: Name artifact
         run: |
           version=$(sed -n 's/^c001apk.versionName=//p' gradle.properties | tr -d '\r')
           mkdir -p build/distribution
-          cp app/build/outputs/apk/preview/app-preview.apk "build/distribution/c001apk-$version-preview.apk"
+          apk=$(find app/build/outputs/apk/unsigned -maxdepth 1 -type f -name '*.apk' -print -quit)
+          test -n "$apk" || { echo 'Unsigned APK was not produced'; exit 1; }
+          package=$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$apk" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")
+          test "$package" = 'com.zailinn.c001apk' || { echo "Unexpected APK package: $package"; exit 1; }
+          if "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify "$apk" >/dev/null 2>&1; then
+            echo 'Expected an unsigned APK, but a signature was found'
+            exit 1
+          fi
+          cp "$apk" "build/distribution/c001apk-$version-unsigned.apk"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: c001apk-preview
+          name: c001apk-unsigned
           path: build/distribution/*.apk
           if-no-files-found: error
           retention-days: 14
