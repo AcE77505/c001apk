@@ -124,7 +124,7 @@ class McpToolsTest {
                 "/v6/topic/tagFeedList" ->
                     """{"data":[]}"""
                 "/v6/page/dataList" ->
-                    """{"data":[{"id":"91","entityType":"feed","message":"${"x".repeat(600)}","replyRows":[{"message":"不应出现在动态摘要中"}]}]}"""
+                    """{"data":[{"id":"91","entityType":"feed","username":"作者","dateline_text":"刚刚","message":"${"x".repeat(600)}","picArr":["https://image.coolapk.com/p.jpg"],"replynum":2,"likenum":3,"message_status":"ok","is_html_article":1,"device_title":"device","targetRow":{"id":"large"},"replyRows":[{"message":"不应出现在动态摘要中"}]},{"id":"ad","entityType":"card","entityTemplate":"sponsorCard","title":"广告"}]}"""
                 else -> """{"data":[]}"""
             }
         }
@@ -143,8 +143,23 @@ class McpToolsTest {
         )
         val post = posts["structuredContent"]!!.jsonObject["items"]!!.jsonArray.single().jsonObject
         assertEquals(1, posts["structuredContent"]!!.jsonObject["count"]!!.jsonPrimitive.content.toInt())
+        assertEquals(3, posts["structuredContent"]!!.jsonObject["next_page"]!!.jsonPrimitive.content.toInt())
+        assertEquals("91", posts["structuredContent"]!!.jsonObject["next_cursor"]!!.jsonPrimitive.content)
         assertEquals(501, post["message"]!!.jsonPrimitive.content.codePointCount(0, post["message"]!!.jsonPrimitive.content.length))
         assertTrue("replyRows" !in post)
+        assertTrue("device_title" !in post)
+        assertTrue("targetRow" !in post)
+        assertEquals("作者", post["username"]!!.jsonPrimitive.content)
+        assertTrue(
+            post.keys.all {
+                it in setOf("id", "entityId", "entityType", "title", "message", "username", "displayUsername",
+                    "dateline_text", "likenum", "replynum", "image_urls", "url")
+            },
+        )
+        assertEquals(
+            "https://image.coolapk.com/p.jpg",
+            post["image_urls"]!!.jsonArray.single().jsonPrimitive.content,
+        )
         assertEquals("/v6/page/dataList", harness.requests.last().url.encodedPath)
         val listUrl = harness.requests.last().url.queryParameter("url").orEmpty()
         assertTrue(listUrl.contains("tagFeedList"))
@@ -255,6 +270,78 @@ class McpToolsTest {
         assertTrue(harness.requests.any {
             it.url.encodedPath.endsWith("/newTagDetail") && it.url.queryParameter("tag") == "小米18点评有礼"
         })
+    }
+
+    @Test
+    fun topicIdRejectsNamesAndNeverReturnsANameSearchWithAnotherId() = runBlocking {
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" ->
+                    """{"data":{"id":"12026","entityType":"topic","title":"123456"}}"""
+                "/v6/topic/tagDetail" ->
+                    """{"code":-5,"message":"话题不存在","data":null}"""
+                "/v6/feed/searchTag" ->
+                    """{"data":[{"id":"12026","entityType":"topic","title":"123456"}]}"""
+                "/v6/product/detail" -> """{"data":null}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val nonNumeric = call(harness.server, "get_topic", """{"topic_id":"小米18"}""")
+        assertTrue(nonNumeric["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(0, harness.requests.size)
+
+        val mismatch = call(harness.server, "get_topic", """{"topic_id":"123456"}""")
+        assertTrue(mismatch["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue("id" !in mismatch["structuredContent"]!!.jsonObject)
+        assertTrue(
+            mismatch["structuredContent"]!!.jsonObject["error"]!!.jsonPrimitive.content
+                .contains("返回了其他 ID"),
+        )
+
+        val numericTopicSearch = call(
+            harness.server,
+            "search_content",
+            """{"query":"123456","category":"topic"}""",
+        )
+        assertTrue(numericTopicSearch["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue("items" !in numericTopicSearch["structuredContent"]!!.jsonObject)
+    }
+
+    @Test
+    fun topicLookupPreservesTemporaryErrorsInsteadOfReturningMissing() = runBlocking {
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" ->
+                    """{"code":-5,"message":"话题不存在","data":null}"""
+                "/v6/topic/tagDetail" ->
+                    """{"code":-3,"message":"话题暂不可用","data":null}"""
+                "/v6/product/detail" ->
+                    """{"code":-5,"message":"产品不存在","data":null}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "get_topic", """{"topic_id":"108439"}""")
+        assertTrue(result["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(
+            result["structuredContent"]!!.jsonObject["error"]!!.jsonPrimitive.content
+                .contains("错误码 -3"),
+        )
+    }
+
+    @Test
+    fun topicNameLookupDoesNotReturnAResultWithAnotherTitle() = runBlocking {
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/topic/newTagDetail" ->
+                    """{"data":{"id":"15066","entityType":"topic","title":"旅行志"}}"""
+                "/v6/feed/searchTag" ->
+                    """{"data":[{"id":"15066","entityType":"topic","title":"旅行志"}]}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "get_topic", """{"tag":"旅行"}""")
+        assertTrue("id" !in result["structuredContent"]!!.jsonObject)
+        assertTrue("title" !in result["structuredContent"]!!.jsonObject)
     }
 
     @Test

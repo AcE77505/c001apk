@@ -318,26 +318,42 @@ class CoolapkRepository(
         }
 
     suspend fun topicDetailById(id: String, skipCaptcha: Boolean = false): LoadResult<Datum> {
+        if (!id.matches(Regex("^[0-9]+$"))) return LoadResult.Error("话题 ID 必须是数字")
+        val errors = mutableListOf<LoadResult.Error>()
+        var mismatchedId = false
+        fun record(result: LoadResult<Datum>) {
+            if (result is LoadResult.Error) errors += result
+        }
+        fun matchesId(topic: Datum) = topic.id == id || topic.entityId == id
+
         val detail = topicDetail(id, null, skipCaptcha)
-        if (detail is LoadResult.Success && detail.value.entityType == "topic") return detail
+        if (detail is LoadResult.Success && detail.value.entityType == "topic" && matchesId(detail.value)) return detail
+        if (detail is LoadResult.Success && detail.value.entityType == "topic") mismatchedId = true
+        record(detail)
         val legacy = dataFromUrl("/v6/topic/tagDetail", listOf("tag" to id), skipCaptcha)
-        if (legacy is LoadResult.Success && legacy.value.entityType == "topic") return legacy
+        if (legacy is LoadResult.Success && legacy.value.entityType == "topic" && matchesId(legacy.value)) return legacy
+        if (legacy is LoadResult.Success && legacy.value.entityType == "topic") mismatchedId = true
+        record(legacy)
         val results = topicSearch(id, Page(), skipCaptcha)
         if (results is LoadResult.Success) {
             val match = results.value.firstOrNull {
-                it.entityType == "topic" && (it.id == id || it.entityId == id)
+                it.entityType == "topic" && matchesId(it)
             }
             if (match != null) return LoadResult.Success(match)
+            if (results.value.any { it.entityType == "topic" }) mismatchedId = true
+        } else if (results is LoadResult.Error) {
+            errors += results
         }
         val product = topicDetail(null, id, skipCaptcha)
-        if (product is LoadResult.Success && product.value.entityType == "product") return product
-        return when {
-            detail is LoadResult.Error && legacy is LoadResult.Error -> legacy
-            detail is LoadResult.Error -> detail
-            legacy is LoadResult.Error -> legacy
-            results is LoadResult.Error -> results
-            product is LoadResult.Error -> product
-            else -> LoadResult.Empty
+        if (product is LoadResult.Success && product.value.entityType == "product" && matchesId(product.value)) return product
+        if (product is LoadResult.Success && product.value.entityType == "product") mismatchedId = true
+        record(product)
+        return errors.firstOrNull {
+            it.errorCode?.substringBefore(" · ") == "-3" || it.kind != ApiFailureKind.Business
+        } ?: if (mismatchedId) {
+            LoadResult.Error("查询话题 ID $id 时接口返回了其他 ID，已拒绝该结果")
+        } else {
+            errors.firstOrNull() ?: LoadResult.Empty
         }
     }
 
@@ -591,7 +607,9 @@ class CoolapkRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            LoadResult.Error(failureMessage(ApiFailure.from(e), verification))
+            ApiFailure.from(e).let { failure ->
+                LoadResult.Error(failureMessage(failure, verification), failure.kind, failure.errorCode)
+            }
         }
     }
 
@@ -648,7 +666,9 @@ class CoolapkRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            LoadResult.Error(failureMessage(ApiFailure.from(e), verification))
+            ApiFailure.from(e).let { failure ->
+                LoadResult.Error(failureMessage(failure, verification), failure.kind, failure.errorCode)
+            }
         }
     }
 
