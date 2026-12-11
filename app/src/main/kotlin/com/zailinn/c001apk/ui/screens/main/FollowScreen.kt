@@ -92,7 +92,7 @@ class LocalFollowFeedViewModel(app: AppContainer) : ContentViewModel(app) {
             pager = LocalFollowPager(users + topics) { source, cursor ->
                 when (source) {
                     is FollowSource.User -> app.repository.userFeed(source.uid, cursor, includeTop = false)
-                    is FollowSource.Topic -> app.repository.topicFeed(source.id, cursor)
+                    is FollowSource.Topic -> app.repository.topicFeed(source.title, cursor)
                 }
             }
         }

@@ -12,7 +12,6 @@ import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.zailinn.c001apk.ui.C001apkApp
 import kotlinx.coroutines.runBlocking
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
@@ -38,13 +37,11 @@ class LocalTopicFollowTest {
     private val topicFeeds = CopyOnWriteArrayList<okhttp3.HttpUrl>()
     private val transport = Interceptor { chain ->
         val request = chain.request()
-        val outer = request.url.queryParameter("url").orEmpty()
-        val inner = if (outer.startsWith("/page?")) "https://example.invalid$outer".toHttpUrl().queryParameter("url").orEmpty() else ""
         val body = when {
             request.url.encodedPath.endsWith("/topic/newTagDetail") -> """{"data":{"id":"7","entityType":"topic","title":"合成话题","logo":"",
                 "tabList":[{"title":"讨论","url":"#/topic/tagFeedList?id=7"}]}}"""
-            inner.startsWith("/topic/tagFeedList") && "sortField=dateline_desc" in inner -> {
-                topicFeeds += "https://example.invalid$inner".toHttpUrl()
+            request.url.encodedPath.endsWith("/topic/tagFeedList") && request.url.queryParameter("tag") == "合成话题" -> {
+                topicFeeds += request.url
                 if (request.url.queryParameter("page") == "1") FixtureTransport.list(FixtureTransport.feed(301, "话题里的最新帖子")) else FixtureTransport.list()
             }
             else -> FixtureTransport.list()
@@ -81,8 +78,9 @@ class LocalTopicFollowTest {
         compose.onNode(hasText("关注") and hasClickAction()).performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("话题里的最新帖子").fetchSemanticsNodes().isNotEmpty() }
         val first = topicFeeds.first()
-        assertEquals("7", first.queryParameter("id"))
-        assertEquals("合成话题", first.queryParameter("title"))
+        assertEquals("合成话题", first.queryParameter("tag"))
+        assertEquals("dateline_desc", first.queryParameter("listType"))
+        assertEquals("1", first.queryParameter("page"))
         // Blocking the topic removes it from the merged feed.
         runBlocking { app.content.blockTopic("合成话题") }
         compose.waitUntil(10_000) { compose.onAllNodesWithText("话题里的最新帖子").fetchSemanticsNodes().isEmpty() }
