@@ -493,6 +493,8 @@ class McpToolsTest {
         assertEquals(3, post["likenum"]!!.jsonPrimitive.int)
         assertEquals(2, post["replynum"]!!.jsonPrimitive.int)
 
+        // Only the calls made from here on matter: the earlier lookup already asked for names.
+        val beforeAccepted = harness.requests.size
         val accepted = call(harness.server, "list_topic_posts", """{"topic_id":"10190","title":"酷安"}""")
         assertFalse(accepted["isError"]!!.jsonPrimitive.content.toBoolean())
         assertEquals(
@@ -500,7 +502,9 @@ class McpToolsTest {
             accepted["structuredContent"]!!.jsonObject["items"]!!.jsonArray.size,
         )
         // The name given by the caller skips the id lookup entirely.
-        assertTrue(harness.requests.none { it.url.encodedPath == "/v6/topic/newTagDetail" })
+        assertTrue(
+            harness.requests.drop(beforeAccepted).none { it.url.encodedPath == "/v6/topic/newTagDetail" },
+        )
 
         val rejected = call(harness.server, "list_topic_posts", """{"topic_id":"10190","tags":"酷安"}""")
         assertTrue(rejected["isError"]!!.jsonPrimitive.content.toBoolean())

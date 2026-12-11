@@ -166,7 +166,9 @@ internal class McpTools(private val repository: CoolapkRepository) {
                             id,
                             "lastupdate_desc",
                             Page(pageNumber + 1, lastItem = rows.cursorLastId ?: cursor),
-                        ).result.let { it is LoadResult.Success && it.value.isEmpty() }
+                        ).result.let { next ->
+                            next == LoadResult.Empty || (next is LoadResult.Success && next.value.isEmpty())
+                        }
                     else -> false
                 }
                 listResult(result, pageNumber, raw, lastPage = lastPage)
