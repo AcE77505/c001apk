@@ -26,7 +26,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
             "获取动态正文、作者、时间、完整原始字段和图片链接。动态 ID 可从酷安链接 /feed/<id> 中取得。",
             schema(
                 required = listOf("post_id"),
-                "post_id" to stringProperty("动态 ID"),
+                "post_id" to identifierProperty("动态 ID；支持字符串或数字"),
             ),
         ),
         McpTool(
@@ -34,22 +34,22 @@ internal class McpTools(private val repository: CoolapkRepository) {
             "分页读取动态评论，包含评论正文、作者、时间和图片链接。使用 next_page 继续读取。",
             schema(
                 required = listOf("post_id"),
-                "post_id" to stringProperty("动态 ID"),
+                "post_id" to identifierProperty("动态 ID；支持字符串或数字"),
                 "page" to intProperty("页码，从 1 开始；后续页使用返回的 next_page", minimum = 1, default = 1),
                 "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
             ),
         ),
         McpTool(
             "get_user",
-            "获取指定用户的公开资料。uid 是用户 ID，不是昵称。",
-            schema(required = listOf("uid"), "uid" to stringProperty("用户 ID")),
+            "获取指定用户的公开资料。uid 是用户 ID，不是昵称；支持字符串或数字。",
+            schema(required = listOf("uid"), "uid" to identifierProperty("用户 ID；支持字符串或数字")),
         ),
         McpTool(
             "list_user_posts",
             "分页列出指定用户发布的动态，不包含匿名内容。",
             schema(
                 required = listOf("uid"),
-                "uid" to stringProperty("用户 ID"),
+                "uid" to identifierProperty("用户 ID；支持字符串或数字"),
                 "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
                 "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
             ),
@@ -60,16 +60,15 @@ internal class McpTools(private val repository: CoolapkRepository) {
             schema(
                 required = emptyList(),
                 "tag" to stringProperty("话题名，例如 Android"),
-                "topic_id" to stringProperty("话题数字 ID；与 tag 二选一"),
+                "topic_id" to identifierProperty("话题数字 ID；与 tag 二选一，支持字符串或数字"),
             ),
         ),
         McpTool(
             "list_topic_posts",
-            "读取指定话题下最新发布的动态。可先调用 get_topic 获取话题 ID 和名称。",
+            "读取指定话题下最新发布的动态。topic_id 接受话题数字 ID 或话题名，可先调用 get_topic。",
             schema(
-                required = listOf("topic_id", "title"),
-                "topic_id" to stringProperty("话题数字 ID"),
-                "title" to stringProperty("话题名称"),
+                required = listOf("topic_id"),
+                "topic_id" to identifierProperty("话题 ID 或名称；支持字符串或数字"),
                 "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
                 "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
             ),
@@ -81,8 +80,8 @@ internal class McpTools(private val repository: CoolapkRepository) {
                 required = listOf("query"),
                 "query" to stringProperty("搜索关键词"),
                 "category" to enumProperty(
-                    "搜索类别；all 会跨动态、数码、话题、用户、应用和游戏搜索",
-                    listOf("all", "feed", "product", "feedTopic", "user", "apk", "game"),
+                    "搜索类别；all 会跨动态、数码、话题、用户、应用和游戏搜索。app 等价于 apk，topic/tag 等价于 feedTopic。",
+                    listOf("all", "feed", "product", "feedTopic", "topic", "tag", "user", "apk", "app", "game"),
                     "all",
                 ),
                 "feed_type" to enumProperty(
@@ -91,11 +90,11 @@ internal class McpTools(private val repository: CoolapkRepository) {
                     "all",
                 ),
                 "sort" to enumProperty(
-                    "排序方式",
+                    "排序方式；未知值会使用 default",
                     listOf("default", "dateline", "hot", "reply"),
                     "default",
                 ),
-                "within_topic" to stringProperty("可选话题名；填写后仅在该话题范围内搜索"),
+                "within_topic" to stringProperty("可选话题名或数字 ID；填写后仅在该话题范围内搜索"),
                 "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
             ),
         ),
@@ -104,7 +103,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
     suspend fun call(name: String, arguments: JsonObject): JsonObject {
         return when (name) {
             "get_post" -> {
-                val id = arguments.requiredString("post_id")
+                val id = arguments.requiredIdentifier("post_id")
                 when (val result = repository.feedDetail(id, verify = false)) {
                     is LoadResult.Success -> success(withImages(result.value))
                     LoadResult.Empty -> successMessage("未找到该动态")
@@ -113,25 +112,34 @@ internal class McpTools(private val repository: CoolapkRepository) {
                 }
             }
             "get_comments" -> {
-                val id = arguments.requiredString("post_id")
+                val id = arguments.requiredIdentifier("post_id")
                 val pageNumber = arguments.page()
+                val post = repository.feedDetail(id, verify = false)
+                if (post is LoadResult.Success && post.value.int("replynum") == 0) {
+                    return emptyListResult(pageNumber)
+                }
                 val result = repository.feedRepliesWithoutPrompt(
                     id,
                     "lastupdate_desc",
-                    Page(pageNumber, lastItem = arguments.optionalString("last_item")),
+                    Page(pageNumber, lastItem = arguments.optionalIdentifier("last_item")),
                 ).result
                 listResult(result, pageNumber)
             }
             "get_user" -> {
-                val uid = arguments.requiredString("uid")
-                dataResult(repository.userSpace(uid, skipCaptcha = true))
+                val uid = arguments.requiredIdentifier("uid")
+                when (val result = repository.userSpace(uid, skipCaptcha = true)) {
+                    is LoadResult.Error -> failure(
+                        if ("错误码 -10001" in result.message) "用户不存在（错误码 -10001）" else result.message,
+                    )
+                    else -> dataResult(result)
+                }
             }
             "list_user_posts" -> {
                 val pageNumber = arguments.page()
                 listResult(
                     repository.userFeed(
-                        arguments.requiredString("uid"),
-                        Page(pageNumber, lastItem = arguments.string("last_item")),
+                        arguments.requiredIdentifier("uid"),
+                        Page(pageNumber, lastItem = arguments.optionalIdentifier("last_item")),
                         includeTop = false,
                         skipCaptcha = true,
                     ),
@@ -140,20 +148,19 @@ internal class McpTools(private val repository: CoolapkRepository) {
             }
             "get_topic" -> {
                 val tag = arguments.optionalString("tag")
-                val id = arguments.optionalString("topic_id")
+                val id = arguments.optionalIdentifier("topic_id")
                 if (tag.isNullOrBlank() && id.isNullOrBlank()) {
                     failure("必须提供 tag 或 topic_id")
                 } else {
-                    dataResult(repository.topicDetail(tag, id, skipCaptcha = true))
+                    dataResult(repository.topicDetail(tag ?: id, null, skipCaptcha = true))
                 }
             }
             "list_topic_posts" -> {
                 val pageNumber = arguments.page()
                 listResult(
                     repository.topicFeed(
-                        arguments.requiredString("topic_id"),
-                        arguments.requiredString("title"),
-                        Page(pageNumber, lastItem = arguments.optionalString("last_item")),
+                        arguments.requiredIdentifier("topic_id"),
+                        Page(pageNumber, lastItem = arguments.optionalIdentifier("last_item")),
                         skipCaptcha = true,
                     ),
                     pageNumber,
@@ -166,16 +173,25 @@ internal class McpTools(private val repository: CoolapkRepository) {
 
     private suspend fun search(arguments: JsonObject): JsonObject {
         val query = arguments.requiredString("query")
-        val category = arguments.optionalString("category") ?: "all"
+        val requestedCategory = arguments.optionalString("category") ?: "all"
+        val category = SEARCH_CATEGORY_ALIASES[requestedCategory] ?: requestedCategory
         val feedType = arguments.optionalString("feed_type") ?: "all"
-        val sort = arguments.optionalString("sort") ?: "default"
+        val requestedSort = arguments.optionalString("sort") ?: "default"
+        val sort = requestedSort.takeIf { it in SEARCH_SORTS } ?: "default"
         require(category in SEARCH_CATEGORIES) { "不支持的搜索类别：$category" }
         require(feedType in SEARCH_FEED_TYPES) { "不支持的动态类别：$feedType" }
-        require(sort in SEARCH_SORTS) { "不支持的排序方式：$sort" }
         val topic = arguments.optionalString("within_topic").orEmpty()
         val page = arguments.page()
-        val pageType = topic.takeIf { it.isNotBlank() }?.let { "tag" }
-        val pageParam = topic.takeIf { it.isNotBlank() }
+        val topicTitle = if (topic.isBlank()) "" else if (topic.all(Char::isDigit)) {
+            when (val result = repository.topicDetail(topic, null, skipCaptcha = true)) {
+                is LoadResult.Success -> result.value.title.orEmpty()
+                is LoadResult.Error -> return failure(result.message)
+                LoadResult.Empty -> return failure("没有找到话题：$topic")
+                LoadResult.Loading -> return failure("话题仍在加载")
+            }
+        } else topic
+        val pageType = topicTitle.takeIf { it.isNotBlank() }?.let { "tag" }
+        val pageParam = topicTitle.takeIf { it.isNotBlank() }
         val categories = if (category == "all") {
             listOf("feed", "product", "feedTopic", "user", "apk", "game")
         } else {
@@ -208,7 +224,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
         return success(buildJsonObject {
             put("query", query)
             put("scope", if (topic.isBlank()) "global" else "topic")
-            put("within_topic", topic)
+            put("within_topic", topicTitle)
             put("page", page)
             put("items", JsonArray(items))
             put("categories", buildJsonArray { categories.forEach { add(JsonPrimitive(it)) } })
@@ -254,6 +270,14 @@ internal class McpTools(private val repository: CoolapkRepository) {
         LoadResult.Loading -> failure("内容仍在加载")
     }
 
+    private fun emptyListResult(page: Int) = success(buildJsonObject {
+        put("page", page)
+        put("items", JsonArray(emptyList()))
+        put("count", 0)
+        put("next_page", JsonNull)
+        put("next_cursor", JsonNull)
+    })
+
     private fun withImages(datum: Datum): JsonObject {
         val images = buildList {
             addAll(datum.mediaImages.map { it.sourceUrl })
@@ -294,6 +318,11 @@ internal class McpTools(private val repository: CoolapkRepository) {
         put("description", description)
     }
 
+    private fun identifierProperty(description: String) = buildJsonObject {
+        put("type", JsonArray(listOf(JsonPrimitive("string"), JsonPrimitive("integer"))))
+        put("description", description)
+    }
+
     private fun intProperty(description: String, minimum: Int, default: Int) = buildJsonObject {
         put("type", "integer")
         put("description", description)
@@ -320,6 +349,17 @@ internal class McpTools(private val repository: CoolapkRepository) {
     private fun JsonObject.requiredString(key: String): String =
         string(key)?.takeIf(String::isNotBlank) ?: throw IllegalArgumentException("缺少必填参数：$key")
 
+    private fun JsonObject.requiredIdentifier(key: String): String =
+        optionalIdentifier(key)?.takeIf(String::isNotBlank) ?: throw IllegalArgumentException("缺少必填参数：$key")
+
+    private fun JsonObject.optionalIdentifier(key: String): String? {
+        if (!containsKey(key)) return null
+        val value = get(key) as? JsonPrimitive ?: throw IllegalArgumentException("$key 必须是字符串或数字")
+        if (value.isString) return value.content.takeIf(String::isNotBlank)
+        return value.content.takeIf { it.matches(Regex("^[0-9]+$")) }
+            ?: throw IllegalArgumentException("$key 必须是字符串或数字")
+    }
+
     private fun JsonObject.page(): Int {
         val value = when (val input = get("page")) {
             null -> 1
@@ -335,6 +375,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
 
     private companion object {
         val SEARCH_CATEGORIES = setOf("all", "feed", "product", "feedTopic", "user", "apk", "game")
+        val SEARCH_CATEGORY_ALIASES = mapOf("app" to "apk", "topic" to "feedTopic", "tag" to "feedTopic")
         val SEARCH_FEED_TYPES = setOf("all", "feed", "feedArticle", "picture", "comment", "rating", "answer", "question", "vote")
         val SEARCH_SORTS = setOf("default", "dateline", "hot", "reply")
     }

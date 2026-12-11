@@ -312,11 +312,14 @@ class CoolapkRepository(
     }
 
     /** A topic's feeds, newest first: the "最新" option of its discussion tab. */
-    suspend fun topicFeed(id: String, title: String, page: Page, skipCaptcha: Boolean = false): LoadResult<List<Datum>> {
-        if (!Regex("^[0-9]+$").matches(id)) return LoadResult.Error("话题编号无效")
-        val inner = "/topic/tagFeedList?id=$id&title=${URLEncoder.encode(title, "UTF-8")}&sortField=dateline_desc"
-        return dataList("/page?url=" + URLEncoder.encode(inner, "UTF-8"), title, page, skipCaptcha = skipCaptcha)
-    }
+    suspend fun topicFeed(tag: String, page: Page, skipCaptcha: Boolean = false): LoadResult<List<Datum>> =
+        list {
+            client.get(
+                "$API/v6/topic/tagFeedList",
+                listOf("tag" to tag, "listType" to "dateline_desc") + page.query(),
+                skipCaptcha = skipCaptcha,
+            )
+        }
 
     /** Resolve the video separately; API credentials never follow it to the CDN. */
     suspend fun livePhotoVideo(media: com.zailinn.c001apk.core.model.GalleryMedia): String {
