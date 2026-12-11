@@ -11,6 +11,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.zailinn.c001apk.ui.C001apkApp
+import com.zailinn.c001apk.mcp.McpForegroundService
 
 class MainActivity : ComponentActivity() {
     private var deepLink by mutableStateOf<Uri?>(null)
@@ -23,6 +24,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) deepLink = intent?.data
         val app = (application as C001apkApplication).container
+        if (app.settings.current.mcpEnabled) McpForegroundService.start(this)
         setContent { C001apkApp(app, deepLink) { deepLink = null } }
     }
 

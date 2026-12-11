@@ -27,18 +27,25 @@ class RequestTest {
     }
 
     @Test
-    fun topicFeedAsksForTheNewestDiscussion() = runTest {
+    fun topicFeedUsesDirectTopicEndpointAndPagingCursor() = runTest {
         val h = Harness()
-        h.repo.topicFeed("7", "合成 话题", Page())
-        val outer = h.transport.requests.single().url.queryParameter("url").orEmpty()
-        assertTrue(outer.startsWith("/page?url="))
-        val inner = "https://example.invalid$outer".toHttpUrl().queryParameter("url").orEmpty().let { "https://example.invalid$it".toHttpUrl() }
-        assertEquals("/topic/tagFeedList", inner.encodedPath)
-        assertEquals("7", inner.queryParameter("id"))
-        assertEquals("合成 话题", inner.queryParameter("title"))
-        assertEquals("dateline_desc", inner.queryParameter("sortField"))
-        assertTrue(h.repo.topicFeed("7&x=1", "合成", Page()) is com.zailinn.c001apk.core.model.LoadResult.Error)
-        assertEquals(1, h.transport.requests.size)
+        h.repo.topicFeed("7", Page(2, lastItem = "123"))
+        val request = h.transport.requests.single()
+        assertEquals("/v6/topic/tagFeedList", request.url.encodedPath)
+        assertEquals("7", request.url.queryParameter("tag"))
+        assertEquals("dateline_desc", request.url.queryParameter("listType"))
+        assertEquals("2", request.url.queryParameter("page"))
+        assertEquals("123", request.url.queryParameter("lastItem"))
+    }
+
+    @Test
+    fun topicSearchUsesTheTagSearchEndpoint() = runTest {
+        val h = Harness()
+        h.repo.topicSearch("142748")
+        val request = h.transport.requests.single()
+        assertEquals("/v6/feed/searchTag", request.url.encodedPath)
+        assertEquals("142748", request.url.queryParameter("q"))
+        assertEquals("1", request.url.queryParameter("page"))
     }
 
     @Test

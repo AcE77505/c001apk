@@ -106,7 +106,9 @@ class CaptchaRetryTest {
         repeat(3) { assertEquals("paused", h.client.get("https://api.coolapk.com/v6/feed/replyList").captchaVerification) }
         assertEquals(1, prompts)
         val failure = h.repo.feedReplies("1", "lastupdate_desc", Page())
-        assertEquals(LoadResult.Error(CoolapkRepository.CAPTCHA_PAUSED), failure)
+        // Compare the surfaced message only: the error also carries the API kind and code.
+        assertTrue(failure is LoadResult.Error)
+        assertEquals(CoolapkRepository.CAPTCHA_PAUSED, (failure as LoadResult.Error).message)
         // After the pause one more attempt is allowed.
         h.now += 31 * 60_000L
         h.client.get("https://api.coolapk.com/v6/feed/replyList")

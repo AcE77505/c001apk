@@ -52,6 +52,7 @@ data class AppSettings(
     val semanticFold: Boolean = false,
     val semanticThreshold: Float = SemanticAnchors.DEFAULT_THRESHOLD,
     val installTime: String = "",
+    val mcpEnabled: Boolean = false,
     /** Where the device model and system come from: [PROTOCOL_LOCAL] or [PROTOCOL_GENERATED]. */
     val protocolSource: Int = PROTOCOL_LOCAL,
     val protocol: ProtocolParams = ProtocolParams(),
@@ -101,6 +102,7 @@ object SettingKeys {
     val semanticFold = booleanPreferencesKey("semanticFold")
     val semanticThreshold = floatPreferencesKey("semanticThreshold")
     val installTime = stringPreferencesKey("installTime")
+    val mcpEnabled = booleanPreferencesKey("mcpEnabled")
     val protocolSource = intPreferencesKey("protocolSource")
 
     val versionName = stringPreferencesKey("versionName")
@@ -233,6 +235,7 @@ class SettingsRepository(
         semanticFold = p[SettingKeys.semanticFold] ?: false,
         semanticThreshold = p[SettingKeys.semanticThreshold] ?: SemanticAnchors.DEFAULT_THRESHOLD,
         installTime = p[SettingKeys.installTime].orEmpty(),
+        mcpEnabled = p[SettingKeys.mcpEnabled] ?: false,
         protocolSource = p[SettingKeys.protocolSource] ?: PROTOCOL_LOCAL,
         protocol = ProtocolParams(
             versionName = p[SettingKeys.versionName] ?: Constants.VERSION_NAME,

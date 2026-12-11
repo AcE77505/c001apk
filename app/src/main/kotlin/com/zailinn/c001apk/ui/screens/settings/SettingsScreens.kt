@@ -44,6 +44,7 @@ import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material.icons.outlined.FormatColorFill
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.ManageAccounts
 import androidx.compose.material.icons.outlined.Palette
@@ -135,6 +136,7 @@ enum class SettingsSection(val title: String, val description: String, val icon:
     Privacy("隐私", "浏览历史、外部链接", Icons.Outlined.PrivacyTip, SettingsGroup.Data),
     Storage("存储与更新", "缓存、版本更新", Icons.Outlined.Storage, SettingsGroup.Data),
     Protocol("协议与设备", "设备标识、请求参数、验证记录", Icons.Outlined.DeveloperMode, SettingsGroup.Advanced),
+    Mcp("MCP 服务", "供 AI 客户端读取动态、评论、用户与话题内容", Icons.Outlined.Hub, SettingsGroup.Advanced),
 }
 
 /** Categories; on wide windows the selected category is shown beside the list. */
@@ -420,6 +422,7 @@ private fun SectionItems(section: SettingsSection) {
                 modifier = Modifier.clickable { navigator.navigate(CaptchaLogRoute) },
             )
         }
+        SettingsSection.Mcp -> McpSettingsItems()
     }
 }
 

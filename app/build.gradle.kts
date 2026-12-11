@@ -71,6 +71,11 @@ android {
             buildConfigField("boolean", "UPDATE_CHECK", "false")
             matchingFallbacks += "release"
         }
+        create("unsigned") {
+            initWith(getByName("release"))
+            signingConfig = null
+            matchingFallbacks += "release"
+        }
     }
 
     compileOptions {

@@ -72,9 +72,22 @@ class CoolapkRepository(
     }
 
     /** With [hideFolded], category matches are left out rather than shown folded, as on the home tabs. */
-    suspend fun dataList(url: String, title: String, page: Page, subTitle: String = "", includeConfigCard: Boolean = false, hideFolded: Boolean = false) =
-        list(includeConfigCard, hideFolded) {
-            client.get("$API/v6/page/dataList", listOf("url" to url, "title" to title, "subTitle" to subTitle) + page.query())
+    suspend fun dataList(
+        url: String,
+        title: String,
+        page: Page,
+        subTitle: String = "",
+        includeConfigCard: Boolean = false,
+        hideFolded: Boolean = false,
+        skipCaptcha: Boolean = false,
+        applyContentFilter: Boolean = true,
+    ) =
+        list(includeConfigCard, hideFolded, applyContentFilter) {
+            client.get(
+                "$API/v6/page/dataList",
+                listOf("url" to url, "title" to title, "subTitle" to subTitle) + page.query(),
+                skipCaptcha = skipCaptcha,
+            )
         }
 
     suspend fun dataListFromUrl(url: String, query: List<Pair<String, String>> = emptyList()) =
@@ -237,15 +250,15 @@ class CoolapkRepository(
         client.get("$API/v6/feed/replyList", subReplyQuery(id, page))
     }
 
-    suspend fun userFeed(uid: String, page: Page, includeTop: Boolean = true) = list {
+    suspend fun userFeed(uid: String, page: Page, includeTop: Boolean = true, skipCaptcha: Boolean = false) = list {
         client.get("$API/v6/user/feedList", listOf("uid" to uid) + page.query() + listOf(
             "showAnonymous" to "0", "isIncludeTop" to if (includeTop) "1" else "0", "showDoing" to "0",
-        ))
+        ), skipCaptcha = skipCaptcha)
     }
 
     suspend fun search(
         type: String, feedType: String, sort: String, keyword: String, isStrict: Int,
-        pageType: String?, pageParam: String?, page: Page,
+        pageType: String?, pageParam: String?, page: Page, skipCaptcha: Boolean = false,
     ) = list {
         client.get("$API/v6/search", buildList {
             add("type" to type); add("feedType" to feedType); add("sort" to sort)
@@ -254,7 +267,7 @@ class CoolapkRepository(
             pageParam?.takeIf { it.isNotEmpty() }?.let { add("pageParam" to it) }
             addAll(page.query())
             add("showAnonymous" to "-1")
-        })
+        }, skipCaptcha = skipCaptcha)
     }
 
     suspend fun coolPic(tag: String, type: String, page: Page) = list {
@@ -279,10 +292,11 @@ class CoolapkRepository(
 
     // region Details
 
-    suspend fun dataFromUrl(url: String, query: List<Pair<String, String>> = emptyList()) =
-        data { client.get(API + url, query) }
+    suspend fun dataFromUrl(url: String, query: List<Pair<String, String>> = emptyList(), skipCaptcha: Boolean = false) =
+        data { client.get(API + url, query, skipCaptcha = skipCaptcha) }
 
-    suspend fun userSpace(uid: String) = dataFromUrl("/v6/user/space", listOf("uid" to uid))
+    suspend fun userSpace(uid: String, skipCaptcha: Boolean = false) =
+        dataFromUrl("/v6/user/space", listOf("uid" to uid), skipCaptcha)
 
     /** An event page (/event/<id>): title, picture, sign-up deadline, rules and a sign-up link. */
     suspend fun eventDetail(id: String): LoadResult<Datum> =
@@ -292,18 +306,166 @@ class CoolapkRepository(
     suspend fun conversationAction(action: ConversationAction, ukey: String): ActionResult =
         getAction("/v6/message/${action.path}", listOf("ukey" to ukey))
 
-    suspend fun topicDetail(tag: String?, id: String?) = when {
-        !tag.isNullOrEmpty() -> dataFromUrl("/v6/topic/newTagDetail", listOf("tag" to tag))
-        !id.isNullOrEmpty() -> dataFromUrl("/v6/product/detail", listOf("id" to id))
+    suspend fun topicDetail(tag: String?, id: String?, skipCaptcha: Boolean = false) = when {
+        !tag.isNullOrEmpty() -> dataFromUrl("/v6/topic/newTagDetail", listOf("tag" to tag), skipCaptcha)
+        !id.isNullOrEmpty() -> dataFromUrl("/v6/product/detail", listOf("id" to id), skipCaptcha)
         else -> LoadResult.Error("缺少话题参数")
     }
 
-    /** A topic's feeds, newest first: the "最新" option of its discussion tab. */
-    suspend fun topicFeed(id: String, title: String, page: Page): LoadResult<List<Datum>> {
-        if (!Regex("^[0-9]+$").matches(id)) return LoadResult.Error("话题编号无效")
-        val inner = "/topic/tagFeedList?id=$id&title=${URLEncoder.encode(title, "UTF-8")}&sortField=dateline_desc"
-        return dataList("/page?url=" + URLEncoder.encode(inner, "UTF-8"), title, page)
+    suspend fun topicSearch(query: String, page: Page = Page(), skipCaptcha: Boolean = false): LoadResult<List<Datum>> =
+        list(applyContentFilter = false) {
+            client.get("$API/v6/feed/searchTag", listOf("q" to query) + page.query(), skipCaptcha = skipCaptcha)
+        }
+
+    /**
+     * A topic by its numeric id. Nothing in the official API takes a topic id
+     * directly: the id is only an internal key, so every attempt resolves it
+     * into something the name-based endpoints accept.
+     *
+     * An accepted answer must carry both the asked id and a topic entity. A
+     * different id is not final while another attempt is still unused, so a
+     * name lookup that lands on a similar topic does not stop the id from
+     * being resolved later.
+     */
+    suspend fun topicDetailById(id: String, skipCaptcha: Boolean = false): LoadResult<Datum> {
+        if (!id.matches(Regex("^[0-9]+$"))) return LoadResult.Error("话题 ID 必须是数字")
+        val errors = mutableListOf<LoadResult.Error>()
+        var mismatchedId = false
+        fun record(result: LoadResult<Datum>) {
+            if (result is LoadResult.Error) errors += result
+        }
+        // Feed items carry the topic id in `tid` with a 3_000_000_000 offset
+        // (topic 10190 is `tid` 3000010190), so a plain equality check rejects
+        // answers that really do belong to the asked topic.
+        fun sameId(candidate: String?, expected: String): Boolean {
+            if (candidate == null) return false
+            if (candidate == expected) return true
+            val number = candidate.toLongOrNull() ?: return false
+            val wanted = expected.toLongOrNull() ?: return false
+            return number - TOPIC_TID_OFFSET == wanted || number == wanted + TOPIC_TID_OFFSET
+        }
+        fun matchesId(topic: Datum) =
+            sameId(topic.id, id) || sameId(topic.entityId, id) || sameId(topic.string("tid"), id)
+
+        val detail = topicDetail(id, null, skipCaptcha)
+        if (detail is LoadResult.Success && detail.value.entityType == "topic" && matchesId(detail.value)) return detail
+        if (detail is LoadResult.Success && detail.value.entityType == "topic") mismatchedId = true
+        record(detail)
+        val legacy = dataFromUrl("/v6/topic/tagDetail", listOf("tag" to id), skipCaptcha)
+        if (legacy is LoadResult.Success && legacy.value.entityType == "topic" && matchesId(legacy.value)) return legacy
+        if (legacy is LoadResult.Success && legacy.value.entityType == "topic") mismatchedId = true
+        record(legacy)
+        val results = topicSearch(id, Page(), skipCaptcha)
+        if (results is LoadResult.Success) {
+            val match = results.value.firstOrNull {
+                it.entityType == "topic" && matchesId(it)
+            }
+            if (match != null) return LoadResult.Success(match)
+            if (results.value.any { it.entityType == "topic" }) mismatchedId = true
+        } else if (results is LoadResult.Error) {
+            errors += results
+        }
+        val product = topicDetail(null, id, skipCaptcha)
+        if (product is LoadResult.Success && product.value.entityType == "product" && matchesId(product.value)) return product
+        if (product is LoadResult.Success && product.value.entityType == "product") mismatchedId = true
+        record(product)
+
+        // The tag detail endpoint also accepts the id on some deployments.
+        val byId = dataFromUrl("/v6/topic/tagDetail", listOf("id" to id), skipCaptcha)
+        if (byId is LoadResult.Success && byId.value.entityType == "topic" && matchesId(byId.value)) return byId
+        if (byId is LoadResult.Success && byId.value.entityType == "topic") mismatchedId = true
+        record(byId)
+
+        // Last resort: a feed published inside the topic carries its name in
+        // `turl` ("/t/<name>"), so the id can be turned back into a name and
+        // resolved through the ordinary tag endpoint.
+        val name = topicNameFromFeed(id, skipCaptcha)
+        if (name != null) {
+            val resolved = topicDetail(name, null, skipCaptcha)
+            if (resolved is LoadResult.Success && resolved.value.entityType == "topic" && matchesId(resolved.value)) {
+                return resolved
+            }
+            record(resolved)
+        }
+        return errors.firstOrNull {
+            it.errorCode?.substringBefore(" · ") == "-3" || it.kind != ApiFailureKind.Business
+        } ?: if (mismatchedId) {
+            LoadResult.Error("查询话题 ID $id 时接口返回了其他 ID，已拒绝该结果")
+        } else {
+            errors.firstOrNull() ?: LoadResult.Empty
+        }
     }
+
+    /**
+     * The topic name that a feed published inside topic [id] points at.
+     *
+     * The topic id itself never appears in a feed, but two other fields do:
+     * `ttitle` holds the topic name (or the product name) and `tid` holds the
+     * topic id with a 3_000_000_000 offset. So a feed whose `tid` maps back to
+     * [id] is proof that its `ttitle`/`turl` name the asked topic, while any
+     * other feed only offers a guess.
+     */
+    private suspend fun topicNameFromFeed(id: String, skipCaptcha: Boolean): String? {
+        // `tagFeedList` is keyed by name, so the id is passed through the tab
+        // URL form (`#/topic/tagFeedList?id=<id>`) that `dataList` understands.
+        // The plain `id` query is tried too, because some deployments accept it.
+        val sources = listOf(
+            list(applyContentFilter = false) {
+                client.get(
+                    "$API/v6/topic/tagFeedList",
+                    listOf("id" to id, "listType" to "dateline_desc", "page" to "1"),
+                    skipCaptcha = skipCaptcha,
+                )
+            },
+            dataList(
+                "#/topic/tagFeedList?id=$id&sortField=dateline_desc",
+                "",
+                Page(1),
+                skipCaptcha = skipCaptcha,
+                applyContentFilter = false,
+            ),
+        )
+        val wanted = id.toLongOrNull() ?: return null
+        fun attachedToTopic(item: Datum): Boolean {
+            val tid = item.string("tid")?.toLongOrNull() ?: return true
+            // 0 means "no entity attached"; a positive id must decode as a topic.
+            return tid == 0L || tid - TOPIC_TID_OFFSET == wanted
+        }
+        fun nameOf(item: Datum): String? {
+            val slug = sequenceOf(item.string("turl"), item.string("url"))
+                .filterNotNull()
+                .mapNotNull { link -> Regex("^/t/([^/?#]+)").find(link)?.groupValues?.get(1) }
+                .mapNotNull { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+                .firstOrNull { it.isNotBlank() }
+            // A `/t/<id>` link is the id itself; the name then lives in `ttitle`.
+            val named = slug?.takeIf { !it.matches(Regex("^[0-9]+$")) } ?: item.string("ttitle")
+            return named?.takeIf { it.isNotBlank() }
+        }
+        // Only feeds attached to this very topic may supply the name: a feed
+        // attached to a product carries the product name in `ttitle`, and using
+        // it would resolve to the wrong entity.
+        return sources.asSequence()
+            .mapNotNull { (it as? LoadResult.Success)?.value }
+            .flatMap { it.asSequence() }
+            .filter(::attachedToTopic)
+            .mapNotNull(::nameOf)
+            .firstOrNull()
+    }
+
+    /** A topic's feeds, newest first: the "最新" option of its discussion tab. */
+    suspend fun topicFeed(
+        tag: String,
+        page: Page,
+        skipCaptcha: Boolean = false,
+        applyContentFilter: Boolean = true,
+    ): LoadResult<List<Datum>> =
+        list(applyContentFilter = applyContentFilter) {
+            client.get(
+                "$API/v6/topic/tagFeedList",
+                listOf("tag" to tag, "listType" to "dateline_desc") + page.query(),
+                skipCaptcha = skipCaptcha,
+            )
+        }
 
     /** Resolve the video separately; API credentials never follow it to the CDN. */
     suspend fun livePhotoVideo(media: com.zailinn.c001apk.core.model.GalleryMedia): String {
@@ -540,7 +702,9 @@ class CoolapkRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            LoadResult.Error(failureMessage(ApiFailure.from(e), verification))
+            ApiFailure.from(e).let { failure ->
+                LoadResult.Error(failureMessage(failure, verification), failure.kind, failure.errorCode)
+            }
         }
     }
 
@@ -586,21 +750,29 @@ class CoolapkRepository(
     private suspend fun list(
         includeConfigCard: Boolean = false,
         hideFolded: Boolean = false,
+        applyContentFilter: Boolean = true,
         request: suspend () -> ApiResponse,
     ): LoadResult<List<Datum>> {
         var verification: String? = null
         return try {
             val response = request()
             verification = response.captchaVerification
-            toList(readApiObject(response), includeConfigCard, hideFolded)
+            toList(readApiObject(response), includeConfigCard, hideFolded, applyContentFilter)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            LoadResult.Error(failureMessage(ApiFailure.from(e), verification))
+            ApiFailure.from(e).let { failure ->
+                LoadResult.Error(failureMessage(failure, verification), failure.kind, failure.errorCode)
+            }
         }
     }
 
-    private suspend fun toList(body: JsonObject, includeConfigCard: Boolean = false, hideFolded: Boolean = false): LoadResult<List<Datum>> {
+    private suspend fun toList(
+        body: JsonObject,
+        includeConfigCard: Boolean = false,
+        hideFolded: Boolean = false,
+        applyContentFilter: Boolean = true,
+    ): LoadResult<List<Datum>> {
         val items = expandListCards((body["data"] as? JsonArray).orEmpty()).toList()
         synchronized(listCopies) {
             items.forEach { item -> item.id?.takeIf { item.entityType == "feed" }?.let { listCopies[it] = item } }
@@ -613,7 +785,7 @@ class CoolapkRepository(
                 // Cursor ids come from every known item, including blocked ones, so a
                 // fully blocked page still moves the next request forward.
                 val known = ContentFilter()
-                val shown = rules.apply(items, includeConfigCard)
+                val shown = if (applyContentFilter) rules.apply(items, includeConfigCard) else items
                 LoadResult.Success(DatumPage(
                     shown,
                     rawFirstId = items.firstOrNull { known.accepts(it, includeConfigCard) && it.id != null }?.id,
@@ -639,6 +811,12 @@ class CoolapkRepository(
         const val CAPTCHA_PAUSED = "服务端暂不接受本客户端的验证结果，已暂停弹出验证，请稍后再试"
         const val PUBLIC_PAGE_APP_ONLY = "这条动态的网页版仅在酷安 App 内显示，游客无法查看，请登录后重试"
         private const val LIST_COPIES = 500
+
+        /**
+         * Feed items report their topic as `tid` = topic id + this offset:
+         * topic 10190 appears as `tid` 3000010190, topic 142535 as 3000142535.
+         */
+        private const val TOPIC_TID_OFFSET = 3_000_000_000L
 
         /**
          * Search results group normal entities inside listCard containers. Expand
