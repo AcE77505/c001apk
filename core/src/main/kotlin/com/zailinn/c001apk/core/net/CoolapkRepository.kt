@@ -334,7 +334,18 @@ class CoolapkRepository(
         fun record(result: LoadResult<Datum>) {
             if (result is LoadResult.Error) errors += result
         }
-        fun matchesId(topic: Datum) = topic.id == id || topic.entityId == id
+        // Feed items carry the topic id in `tid` with a 3_000_000_000 offset
+        // (topic 10190 is `tid` 3000010190), so a plain equality check rejects
+        // answers that really do belong to the asked topic.
+        fun sameId(candidate: String?, expected: String): Boolean {
+            if (candidate == null) return false
+            if (candidate == expected) return true
+            val number = candidate.toLongOrNull() ?: return false
+            val wanted = expected.toLongOrNull() ?: return false
+            return number - TOPIC_TID_OFFSET == wanted || number == wanted + TOPIC_TID_OFFSET
+        }
+        fun matchesId(topic: Datum) =
+            sameId(topic.id, id) || sameId(topic.entityId, id) || sameId(topic.string("tid"), id)
 
         val detail = topicDetail(id, null, skipCaptcha)
         if (detail is LoadResult.Success && detail.value.entityType == "topic" && matchesId(detail.value)) return detail
@@ -385,21 +396,60 @@ class CoolapkRepository(
         }
     }
 
-    /** The topic name that a feed published inside topic [id] points at, if any. */
+    /**
+     * The topic name that a feed published inside topic [id] points at.
+     *
+     * The topic id itself never appears in a feed, but two other fields do:
+     * `ttitle` holds the topic name (or the product name) and `tid` holds the
+     * topic id with a 3_000_000_000 offset. So a feed whose `tid` maps back to
+     * [id] is proof that its `ttitle`/`turl` name the asked topic, while any
+     * other feed only offers a guess.
+     */
     private suspend fun topicNameFromFeed(id: String, skipCaptcha: Boolean): String? {
-        val feeds = list(applyContentFilter = false) {
-            client.get(
-                "$API/v6/topic/tagFeedList",
-                listOf("id" to id, "listType" to "dateline_desc", "page" to "1"),
+        // `tagFeedList` is keyed by name, so the id is passed through the tab
+        // URL form (`#/topic/tagFeedList?id=<id>`) that `dataList` understands.
+        // The plain `id` query is tried too, because some deployments accept it.
+        val sources = listOf(
+            list(applyContentFilter = false) {
+                client.get(
+                    "$API/v6/topic/tagFeedList",
+                    listOf("id" to id, "listType" to "dateline_desc", "page" to "1"),
+                    skipCaptcha = skipCaptcha,
+                )
+            },
+            dataList(
+                "#/topic/tagFeedList?id=$id&sortField=dateline_desc",
+                "",
+                Page(1),
                 skipCaptcha = skipCaptcha,
-            )
+                applyContentFilter = false,
+            ),
+        )
+        val wanted = id.toLongOrNull() ?: return null
+        fun attachedToTopic(item: Datum): Boolean {
+            val tid = item.string("tid")?.toLongOrNull() ?: return true
+            // 0 means "no entity attached"; a positive id must decode as a topic.
+            return tid == 0L || tid - TOPIC_TID_OFFSET == wanted
         }
-        val items = (feeds as? LoadResult.Success)?.value ?: return null
-        return items.asSequence()
-            .flatMap { item -> sequenceOf(item.string("turl"), item.string("url")).filterNotNull() }
-            .mapNotNull { link -> Regex("^/t/([^/?#]+)").find(link)?.groupValues?.get(1) }
-            .mapNotNull { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
-            .firstOrNull { it.isNotBlank() && !it.matches(Regex("^[0-9]+$")) }
+        fun nameOf(item: Datum): String? {
+            val slug = sequenceOf(item.string("turl"), item.string("url"))
+                .filterNotNull()
+                .mapNotNull { link -> Regex("^/t/([^/?#]+)").find(link)?.groupValues?.get(1) }
+                .mapNotNull { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+                .firstOrNull { it.isNotBlank() }
+            // A `/t/<id>` link is the id itself; the name then lives in `ttitle`.
+            val named = slug?.takeIf { !it.matches(Regex("^[0-9]+$")) } ?: item.string("ttitle")
+            return named?.takeIf { it.isNotBlank() }
+        }
+        // Only feeds attached to this very topic may supply the name: a feed
+        // attached to a product carries the product name in `ttitle`, and using
+        // it would resolve to the wrong entity.
+        return sources.asSequence()
+            .mapNotNull { (it as? LoadResult.Success)?.value }
+            .flatMap { it.asSequence() }
+            .filter(::attachedToTopic)
+            .mapNotNull(::nameOf)
+            .firstOrNull()
     }
 
     /** A topic's feeds, newest first: the "最新" option of its discussion tab. */
@@ -761,6 +811,12 @@ class CoolapkRepository(
         const val CAPTCHA_PAUSED = "服务端暂不接受本客户端的验证结果，已暂停弹出验证，请稍后再试"
         const val PUBLIC_PAGE_APP_ONLY = "这条动态的网页版仅在酷安 App 内显示，游客无法查看，请登录后重试"
         private const val LIST_COPIES = 500
+
+        /**
+         * Feed items report their topic as `tid` = topic id + this offset:
+         * topic 10190 appears as `tid` 3000010190, topic 142535 as 3000142535.
+         */
+        private const val TOPIC_TID_OFFSET = 3_000_000_000L
 
         /**
          * Search results group normal entities inside listCard containers. Expand

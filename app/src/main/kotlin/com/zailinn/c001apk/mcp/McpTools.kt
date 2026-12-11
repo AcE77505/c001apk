@@ -81,12 +81,12 @@ internal class McpTools(private val repository: CoolapkRepository) {
         McpTool(
             "list_topic_posts",
             "读取指定话题下最新发布的动态。topic_id 必须是数字 ID；只有话题名称时先调用 get_topic 的 tag 解析出 ID，" +
-                "也可以把已知名称作为可选 title 一起传入，省去一次解析。字段裁剪用可选 fields，" +
+                "也可以把已知名称作为可选 title 一起传入，省去一次解析；title 与 topic_id 不符会报 title_mismatch。字段裁剪用可选 fields，" +
                 "raw=true 时保留服务端完整字段。",
             schema(
                 required = listOf("topic_id"),
                 "topic_id" to identifierProperty("话题数字 ID；支持字符串或数字"),
-                "title" to stringProperty("可选话题名称；与 topic_id 匹配时直接按名称读取，名称不符则回退到按 ID 解析"),
+                "title" to stringProperty("可选话题名称；与 topic_id 一致时可省去一次 ID 解析，不符会直接报 title_mismatch 而不是返回空列表"),
                 "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
                 "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
                 "fields" to fieldsProperty(),
@@ -394,26 +394,60 @@ internal class McpTools(private val repository: CoolapkRepository) {
         // A known name skips the id lookup; without one the id is resolved first.
         val hint = arguments.optionalString("title")?.takeIf(String::isNotBlank)
         var topic: Datum? = null
-        if (hint == null) {
-            when (val resolved = topicById(topicId)) {
-                is LoadResult.Success -> {
-                    if (resolved.value.entityType != "topic") {
-                        return failure("ID $topicId 对应的不是话题（实体类型：${resolved.value.entityType ?: "未知"}）")
-                    }
-                    topic = resolved.value
+        val pageRequest = Page(page, lastItem = cursor)
+        val results = mutableListOf<LoadResult<List<Datum>>>()
+        var hintFeed: LoadResult<List<Datum>>? = null
+
+        // The caller's own name is tried first: when it is right, no id lookup
+        // is needed at all.
+        if (hint != null) {
+            val asked = repository.topicFeed(hint, pageRequest, skipCaptcha = true, applyContentFilter = false)
+            results += asked
+            if (asked is LoadResult.Success && asked.value.isNotEmpty()) {
+                // Posts carry their topic in `tid` (id + 3_000_000_000), so the
+                // feeds of another topic must not answer for this id.
+                if (asked.value.all { it.belongsToTopic(topicId) }) {
+                    return topicPostListResult(asked, page, raw, fields)
                 }
-                LoadResult.Empty -> return failure("没有找到话题 ID：$topicId")
-                is LoadResult.Error -> return topicFailure(resolved.message, resolved.kind, resolved.errorCode)
-                LoadResult.Loading -> return failure("话题仍在加载")
+            } else {
+                hintFeed = asked
             }
+        }
+
+        // The name must match the id: a misspelt title would otherwise come back
+        // as an empty list, which reads as "this topic has no posts" rather than
+        // as the wrong parameter it is.
+        when (val resolved = topicById(topicId)) {
+            is LoadResult.Success -> {
+                if (resolved.value.entityType != "topic") {
+                    return failure("ID $topicId 对应的不是话题（实体类型：${resolved.value.entityType ?: "未知"}）")
+                }
+                topic = resolved.value
+            }
+            LoadResult.Empty -> return topicFailure("没有找到话题 ID：$topicId", null, null, reason = "not_found")
+            is LoadResult.Error -> return topicFailure(resolved.message, resolved.kind, resolved.errorCode)
+            LoadResult.Loading -> return failure("话题仍在加载")
         }
 
         val title = topic?.title?.takeIf(String::isNotBlank) ?: hint
             ?: return failure("话题 ID $topicId 没有可用名称，无法读取动态")
-        val pageRequest = Page(page, lastItem = cursor)
-        val results = mutableListOf<LoadResult<List<Datum>>>()
-        results += repository.topicFeed(title, pageRequest, skipCaptcha = true, applyContentFilter = false)
-        val direct = results.last()
+        if (hint != null && !hint.equals(title, ignoreCase = true)) {
+            return failure(
+                buildJsonObject {
+                    put("error", "title 与 topic_id 不符：ID $topicId 对应的话题是「$title」，不是「$hint」")
+                    put("reason", "title_mismatch")
+                    put("retryable", false)
+                    put("topic_id", topicId)
+                    put("resolved_title", title)
+                },
+            )
+        }
+
+        // Reuse the caller's own name request when it already asked this name.
+        val reuse = hintFeed?.takeIf { hint?.equals(title, ignoreCase = true) == true }
+        val direct: LoadResult<List<Datum>> = reuse ?: repository
+            .topicFeed(title, pageRequest, skipCaptcha = true, applyContentFilter = false)
+            .also { results += it }
         if (direct is LoadResult.Success && direct.value.isNotEmpty()) {
             return topicPostListResult(direct, page, raw, fields)
         }
@@ -470,6 +504,14 @@ internal class McpTools(private val repository: CoolapkRepository) {
         return repository.topicDetailById(id, skipCaptcha = true).also {
             if (it is LoadResult.Success) rememberTopic(it.value)
         }
+    }
+
+    /** True when a feed's `tid` belongs to [topicId] (or is unattached, `0`). */
+    private fun Datum.belongsToTopic(topicId: String): Boolean {
+        val tid = string("tid")?.toLongOrNull() ?: return true
+        if (tid == 0L) return true
+        val wanted = topicId.toLongOrNull() ?: return true
+        return tid - TOPIC_TID_OFFSET == wanted
     }
 
     private fun rememberTopic(topic: Datum) {
@@ -627,10 +669,15 @@ internal class McpTools(private val repository: CoolapkRepository) {
      * a topic that is missing stays missing, a temporary server code deserves a
      * retry, and an id that resolved to another topic is a naming ambiguity.
      */
-    private fun topicFailure(message: String, kind: ApiFailureKind?, errorCode: String? = null) = failure(
+    private fun topicFailure(
+        message: String,
+        kind: ApiFailureKind?,
+        errorCode: String? = null,
+        reason: String = topicReason(message, errorCode),
+    ) = failure(
         buildJsonObject {
             put("error", message)
-            put("reason", topicReason(message, errorCode))
+            put("reason", reason)
             put("retryable", topicRetryable(kind, errorCode))
             if (errorCode != null) put("error_code", errorCode)
         },
@@ -776,6 +823,8 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val SEARCH_FEED_TYPE_ALIASES = mapOf("article" to "feedArticle")
         val TOPIC_ENTITY_TYPES = setOf("topic", "product", "auto")
         const val MAX_CACHED_TOPICS = 256
+        /** A feed's `tid` is its topic id plus this offset (10190 -> 3000010190). */
+        const val TOPIC_TID_OFFSET = 3_000_000_000L
         const val SUMMARY_MESSAGE_CHARS = 200
         /** The reply API's page size, used to guess whether a page is the last one. */
         const val REPLY_PAGE_HINT = 20

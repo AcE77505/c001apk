@@ -557,6 +557,61 @@ class McpToolsTest {
     }
 
     @Test
+    fun topicPostsAcceptATitleThatMatchesButRejectAMisspeltOne() = runBlocking {
+        val harness = server { request ->
+            when {
+                request.url.encodedPath == "/v6/topic/newTagDetail" &&
+                    request.url.queryParameter("tag") == "10190" ->
+                    """{"data":{"id":"10190","entityId":"10190","entityType":"topic","title":"酷安"}}"""
+                request.url.encodedPath == "/v6/topic/tagFeedList" &&
+                    request.url.queryParameter("tag") == "酷安" ->
+                    // `tid` is the topic id offset by 3_000_000_000.
+                    """{"data":[{"id":"91","entityType":"feed","message":"正文","tid":"3000010190","ttitle":"酷安"}]}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val accepted = call(harness.server, "list_topic_posts", """{"topic_id":"10190","title":"酷安"}""")
+        assertFalse(accepted["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(
+            1,
+            accepted["structuredContent"]!!.jsonObject["items"]!!.jsonArray.size,
+        )
+
+        // A misspelt name must be reported as a parameter error, not as an
+        // empty topic: the two mean very different things to the caller.
+        val misspelt = call(harness.server, "list_topic_posts", """{"topic_id":"10190","title":"随便写个错名字"}""")
+        assertTrue(misspelt["isError"]!!.jsonPrimitive.content.toBoolean())
+        val body = misspelt["structuredContent"]!!.jsonObject
+        assertEquals("title_mismatch", body["reason"]!!.jsonPrimitive.content)
+        assertEquals("酷安", body["resolved_title"]!!.jsonPrimitive.content)
+        assertFalse(body["retryable"]!!.jsonPrimitive.content.toBoolean())
+    }
+
+    @Test
+    fun aTitleHintCannotAnswerForAnotherTopicsId() = runBlocking {
+        // 14715's name is used for id 10190: the feeds exist, but their `tid`
+        // proves they belong to another topic, so the answer must not be used.
+        val harness = server { request ->
+            when {
+                request.url.encodedPath == "/v6/topic/newTagDetail" &&
+                    request.url.queryParameter("tag") == "10190" ->
+                    """{"data":{"id":"10190","entityId":"10190","entityType":"topic","title":"酷安"}}"""
+                request.url.encodedPath == "/v6/topic/tagFeedList" &&
+                    request.url.queryParameter("tag") == "酷安夜话" ->
+                    """{"data":[{"id":"91","entityType":"feed","message":"正文","tid":"3000014715"}]}"""
+                request.url.encodedPath == "/v6/topic/tagFeedList" &&
+                    request.url.queryParameter("tag") == "酷安" ->
+                    """{"data":[]}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "list_topic_posts", """{"topic_id":"10190","title":"酷安夜话"}""")
+        val body = result["structuredContent"]!!.jsonObject
+        assertEquals("title_mismatch", body["reason"]!!.jsonPrimitive.content)
+        assertEquals("酷安", body["resolved_title"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun fieldsSelectsAnExplicitProjectionAndKeepsOnlyTheFirstImage() = runBlocking {
         val harness = server { request ->
             when (request.url.encodedPath) {
