@@ -8,6 +8,7 @@ import com.zailinn.c001apk.core.net.ApiFailureKind
 import com.zailinn.c001apk.core.net.CoolapkRepository
 import com.zailinn.c001apk.core.net.HttpsUpgrade
 import com.zailinn.c001apk.core.net.Page
+import com.zailinn.c001apk.core.net.ReplySource
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -37,7 +38,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
         ),
         McpTool(
             "get_comments",
-            "分页读取动态评论，包含评论正文、作者、时间和图片链接。使用 next_page 继续读取。",
+            "分页读取动态评论，包含评论正文、作者、时间和图片链接。使用 next_page 继续读取，next_page 为 null 表示评论已取完。",
             schema(
                 required = listOf("post_id"),
                 "post_id" to identifierProperty("动态 ID；支持字符串或数字"),
@@ -79,10 +80,13 @@ internal class McpTools(private val repository: CoolapkRepository) {
         ),
         McpTool(
             "list_topic_posts",
-            "读取指定话题下最新发布的动态。topic_id 必须是数字 ID；话题名称请传给 get_topic 的 tag。",
+            "读取指定话题下最新发布的动态。topic_id 必须是数字 ID；只有话题名称时先调用 get_topic 的 tag 解析出 ID，" +
+                "也可以把已知名称作为可选 title 一起传入，省去一次解析。字段裁剪用可选 fields，" +
+                "raw=true 时保留服务端完整字段。",
             schema(
                 required = listOf("topic_id"),
                 "topic_id" to identifierProperty("话题数字 ID；支持字符串或数字"),
+                "title" to stringProperty("可选话题名称；与 topic_id 匹配时直接按名称读取，名称不符则回退到按 ID 解析"),
                 "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
                 "last_item" to stringProperty("可选分页游标；优先使用上一页返回的 next_cursor"),
                 "fields" to fieldsProperty(),
@@ -141,12 +145,31 @@ internal class McpTools(private val repository: CoolapkRepository) {
                 if (post is LoadResult.Success && post.value.int("replynum") == 0) {
                     return emptyListResult(pageNumber)
                 }
-                val result = repository.feedRepliesWithoutPrompt(
+                val topLevel = if (post is LoadResult.Success) post.value.int("commentnum") else null
+                val cursor = arguments.optionalIdentifier("last_item")
+                val reply = repository.feedRepliesWithoutPrompt(
                     id,
                     "lastupdate_desc",
-                    Page(pageNumber, lastItem = arguments.optionalIdentifier("last_item")),
-                ).result
-                listResult(result, pageNumber, raw)
+                    Page(pageNumber, lastItem = cursor),
+                )
+                val result = reply.result
+                val rows = (result as? LoadResult.Success)?.value.orEmpty()
+                // webReplies only embeds the hot replies of the public page: no further pages.
+                val lastPage = when {
+                    reply.source == ReplySource.Web -> true
+                    rows.isEmpty() -> true
+                    // The reply API has no total, so an empty page after this one is the
+                    // only proof of the end. Probe only when this page plausibly is the
+                    // tail, judging by the feed's top-level comment count.
+                    topLevel != null && topLevel - (pageNumber - 1) * REPLY_PAGE_HINT - rows.size <= TAIL_SLACK ->
+                        repository.feedRepliesWithoutPrompt(
+                            id,
+                            "lastupdate_desc",
+                            Page(pageNumber + 1, lastItem = rows.cursorLastId ?: cursor),
+                        ).result.let { it is LoadResult.Success && it.value.isEmpty() }
+                    else -> false
+                }
+                listResult(result, pageNumber, raw, lastPage = lastPage)
             }
             "get_user" -> {
                 val uid = arguments.requiredIdentifier("uid")
@@ -366,17 +389,24 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val cursor = arguments.optionalIdentifier("last_item")
         val raw = arguments.raw()
         val fields = arguments.fields()
-        val topic = when (val result = topicById(topicId)) {
-            is LoadResult.Success -> result.value
-            LoadResult.Empty -> return failure("没有找到话题 ID：$topicId")
-            is LoadResult.Error -> return topicFailure(result.message, result.kind, result.errorCode)
-            LoadResult.Loading -> return failure("话题仍在加载")
-        }
-        if (topic.entityType != "topic") {
-            return failure("ID $topicId 对应的不是话题（实体类型：${topic.entityType ?: "未知"}）")
+        // A known name skips the id lookup; without one the id is resolved first.
+        val hint = arguments.optionalString("title")?.takeIf(String::isNotBlank)
+        var topic: Datum? = null
+        if (hint == null) {
+            when (val resolved = topicById(topicId)) {
+                is LoadResult.Success -> {
+                    if (resolved.value.entityType != "topic") {
+                        return failure("ID $topicId 对应的不是话题（实体类型：${resolved.value.entityType ?: "未知"}）")
+                    }
+                    topic = resolved.value
+                }
+                LoadResult.Empty -> return failure("没有找到话题 ID：$topicId")
+                is LoadResult.Error -> return topicFailure(resolved.message, resolved.kind, resolved.errorCode)
+                LoadResult.Loading -> return failure("话题仍在加载")
+            }
         }
 
-        val title = topic.title?.takeIf(String::isNotBlank)
+        val title = topic?.title?.takeIf(String::isNotBlank) ?: hint
             ?: return failure("话题 ID $topicId 没有可用名称，无法读取动态")
         val pageRequest = Page(page, lastItem = cursor)
         val results = mutableListOf<LoadResult<List<Datum>>>()
@@ -394,7 +424,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
             }
         }
 
-        val tab = topic.list("tabList").firstOrNull { it.url?.contains("tagFeedList") == true }
+        val tab = topic?.list("tabList").orEmpty().firstOrNull { it.url?.contains("tagFeedList") == true }
         val tabUrl = tab?.url
         if (!tabUrl.isNullOrBlank()) {
             results += repository.dataList(
@@ -465,14 +495,21 @@ internal class McpTools(private val repository: CoolapkRepository) {
         summary: Boolean = false,
         continueOnEmpty: Boolean = false,
         fields: Set<String>? = null,
+        lastPage: Boolean = false,
     ): JsonObject = when (result) {
         is LoadResult.Success -> {
             val rows = result.value
+            val more = when {
+                lastPage -> false
+                rows.isNotEmpty() -> true
+                continueOnEmpty -> true
+                else -> false
+            }
             success(buildJsonObject {
                 put("page", page)
                 put("items", JsonArray(rows.map { render(it, raw, summary, fields) }))
                 put("count", rows.size)
-                put("next_page", if (rows.isEmpty() && !continueOnEmpty) JsonNull else JsonPrimitive(page + 1))
+                put("next_page", if (more) JsonPrimitive(page + 1) else JsonNull)
                 put("next_cursor", rows.cursorLastId?.let { JsonPrimitive(it) } ?: JsonNull)
             })
         }
@@ -738,6 +775,10 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val TOPIC_ENTITY_TYPES = setOf("topic", "product", "auto")
         const val MAX_CACHED_TOPICS = 256
         const val SUMMARY_MESSAGE_CHARS = 200
+        /** The reply API's page size, used to guess whether a page is the last one. */
+        const val REPLY_PAGE_HINT = 20
+        /** Slack for replies the feed counts but the list does not return. */
+        const val TAIL_SLACK = 5
         /** Counters that some endpoints send as a string. */
         val NUMERIC_FIELDS = setOf(
             "id", "entityId", "dateline", "lastupdate", "likenum", "replynum", "favnum",

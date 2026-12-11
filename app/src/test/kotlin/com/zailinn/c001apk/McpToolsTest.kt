@@ -493,9 +493,63 @@ class McpToolsTest {
         assertEquals(3, post["likenum"]!!.jsonPrimitive.int)
         assertEquals(2, post["replynum"]!!.jsonPrimitive.int)
 
-        val rejected = call(harness.server, "list_topic_posts", """{"topic_id":"10190","title":"酷安"}""")
+        val accepted = call(harness.server, "list_topic_posts", """{"topic_id":"10190","title":"酷安"}""")
+        assertFalse(accepted["isError"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(
+            1,
+            accepted["structuredContent"]!!.jsonObject["items"]!!.jsonArray.size,
+        )
+        // The name given by the caller skips the id lookup entirely.
+        assertTrue(harness.requests.none { it.url.encodedPath == "/v6/topic/newTagDetail" })
+
+        val rejected = call(harness.server, "list_topic_posts", """{"topic_id":"10190","tags":"酷安"}""")
         assertTrue(rejected["isError"]!!.jsonPrimitive.content.toBoolean())
         assertTrue(rejected["content"]!!.jsonArray.single().jsonObject["text"]!!.jsonPrimitive.content.contains("不支持的参数"))
+    }
+
+    @Test
+    fun lastCommentPageReportsNoNextPageInsteadOfAnEmptyFollowUp() = runBlocking {
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/feed/detail" ->
+                    """{"data":{"id":"91","entityType":"feed","replynum":2,"commentnum":2}}"""
+                "/v6/feed/replyList" ->
+                    if (request.url.queryParameter("page") == "1") {
+                        """{"data":[{"id":"2","entityType":"feed_reply","message":"甲"},{"id":"1","entityType":"feed_reply","message":"乙"}]}"""
+                    } else {
+                        """{"data":[]}"""
+                    }
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "get_comments", """{"post_id":"91"}""")
+        val structured = result["structuredContent"]!!.jsonObject
+        assertEquals(2, structured["count"]!!.jsonPrimitive.int)
+        assertTrue(structured["next_page"] === JsonNull)
+        assertEquals("1", structured["next_cursor"]!!.jsonPrimitive.content)
+        assertEquals(
+            listOf("/v6/feed/detail", "/v6/feed/replyList", "/v6/feed/replyList"),
+            harness.requests.map { it.url.encodedPath },
+        )
+    }
+
+    @Test
+    fun commentPageWithMoreToComeDoesNotProbeTheNextPage() = runBlocking {
+        val replies = (1..20).joinToString(",") { """{"id":"$it","entityType":"feed_reply","message":"评论$it"}""" }
+        val harness = server { request ->
+            when (request.url.encodedPath) {
+                "/v6/feed/detail" ->
+                    """{"data":{"id":"91","entityType":"feed","replynum":200,"commentnum":200}}"""
+                "/v6/feed/replyList" -> """{"data":[$replies]}"""
+                else -> """{"data":[]}"""
+            }
+        }
+        val result = call(harness.server, "get_comments", """{"post_id":"91"}""")
+        assertEquals(2, result["structuredContent"]!!.jsonObject["next_page"]!!.jsonPrimitive.int)
+        assertEquals(
+            listOf("/v6/feed/detail", "/v6/feed/replyList"),
+            harness.requests.map { it.url.encodedPath },
+        )
     }
 
     @Test
