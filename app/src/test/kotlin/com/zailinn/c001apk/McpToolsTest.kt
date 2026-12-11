@@ -81,14 +81,19 @@ class McpToolsTest {
             names,
         )
         val search = definitions.single { it.jsonObject["name"]!!.jsonPrimitive.content == "search_content" }.jsonObject
-        val category = search["inputSchema"]!!.jsonObject["properties"]!!.jsonObject["category"]!!.jsonObject
+        val properties = search["inputSchema"]!!.jsonObject["properties"]!!.jsonObject
+        val category = properties["category"]!!.jsonObject
+        val feedTypes = properties["feed_type"]!!.jsonObject["enum"]!!.jsonArray
+            .map { it.jsonPrimitive.content }
         assertTrue(category["enum"] is JsonArray)
+        assertTrue("article" in feedTypes)
+        assertTrue("video" in feedTypes)
     }
 
     @Test
     fun postToolReturnsOriginalContentAndExplicitImageLinks() = runBlocking {
         val harness = server {
-            """{"data":{"id":"91","entityType":"feed","message":"正文","picArr":["https://image.coolapk.com/a.jpg"]}}"""
+            """{"data":{"id":"91","entityType":"feed","message":"正文","picArr":["https://image.coolapk.com/a.jpg"],"irrelevant_blob":"large raw data"}}"""
         }
         val result = call(harness.server, "get_post", """{"post_id":"91"}""")
         assertFalse(result["isError"]!!.jsonPrimitive.content.toBoolean())
@@ -98,6 +103,12 @@ class McpToolsTest {
             "https://image.coolapk.com/a.jpg",
             structured["image_urls"]!!.jsonArray.single().jsonPrimitive.content,
         )
+        assertTrue("irrelevant_blob" !in structured)
+        val raw = call(harness.server, "get_post", """{"post_id":"91","raw":true}""")
+        assertEquals(
+            "large raw data",
+            raw["structuredContent"]!!.jsonObject["irrelevant_blob"]!!.jsonPrimitive.content,
+        )
     }
 
     @Test
@@ -105,6 +116,8 @@ class McpToolsTest {
         val harness = server { request ->
             when (request.url.encodedPath) {
                 "/v6/topic/newTagDetail" ->
+                    """{"code":-5,"message":"话题不存在","data":null}"""
+                "/v6/topic/tagDetail" ->
                     """{"data":{"id":"10190","entityType":"topic","title":"酷安"}}"""
                 "/v6/topic/tagFeedList" ->
                     """{"data":[{"id":"91","entityType":"feed","message":"话题动态"}]}"""
@@ -114,9 +127,12 @@ class McpToolsTest {
         val topic = call(harness.server, "get_topic", """{"topic_id":10190}""")
         assertFalse(topic["isError"]!!.jsonPrimitive.content.toBoolean())
         assertEquals("酷安", topic["structuredContent"]!!.jsonObject["title"]!!.jsonPrimitive.content)
-        val detailRequest = harness.requests.single()
+        val detailRequest = harness.requests.first()
         assertEquals("/v6/topic/newTagDetail", detailRequest.url.encodedPath)
         assertEquals("10190", detailRequest.url.queryParameter("tag"))
+        val fallbackRequest = harness.requests[1]
+        assertEquals("/v6/topic/tagDetail", fallbackRequest.url.encodedPath)
+        assertEquals("10190", fallbackRequest.url.queryParameter("tag"))
 
         val posts = call(
             harness.server,
@@ -135,8 +151,10 @@ class McpToolsTest {
     @Test
     fun searchMapsAliasesResolvesTopicIdsAndDefaultsUnknownSort() = runBlocking {
         val harness = server { request ->
-            if (request.url.encodedPath.endsWith("/newTagDetail")) {
+            if (request.url.encodedPath.endsWith("/tagDetail")) {
                 """{"data":{"id":"5754","entityType":"topic","title":"小米18"}}"""
+            } else if (request.url.encodedPath.endsWith("/newTagDetail")) {
+                """{"code":-5,"message":"话题不存在","data":null}"""
             } else {
                 """{"data":[]}"""
             }
@@ -160,6 +178,19 @@ class McpToolsTest {
         assertEquals("feedTopic", harness.requests.last().url.queryParameter("type"))
         assertEquals("tag", harness.requests.last().url.queryParameter("pageType"))
         assertEquals("小米18", harness.requests.last().url.queryParameter("pageParam"))
+
+        call(
+            harness.server,
+            "search_content",
+            """{"query":"测试","category":"feed","feed_type":"article"}""",
+        )
+        assertEquals("article", harness.requests.last().url.queryParameter("feedType"))
+        call(
+            harness.server,
+            "search_content",
+            """{"query":"测试","category":"feed","feed_type":"video"}""",
+        )
+        assertEquals("video", harness.requests.last().url.queryParameter("feedType"))
     }
 
     @Test

@@ -311,6 +311,12 @@ class CoolapkRepository(
         else -> LoadResult.Error("缺少话题参数")
     }
 
+    suspend fun topicDetailById(id: String, skipCaptcha: Boolean = false): LoadResult<Datum> {
+        val result = topicDetail(id, null, skipCaptcha)
+        if (result !is LoadResult.Error || "错误码 -5" !in result.message) return result
+        return dataFromUrl("/v6/topic/tagDetail", listOf("tag" to id), skipCaptcha)
+    }
+
     /** A topic's feeds, newest first: the "最新" option of its discussion tab. */
     suspend fun topicFeed(tag: String, page: Page, skipCaptcha: Boolean = false): LoadResult<List<Datum>> =
         list {
