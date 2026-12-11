@@ -108,7 +108,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
                     listOf("default", "dateline", "hot", "reply"),
                     "default",
                 ),
-                "within_topic" to stringProperty("可选话题名或数字 ID；填写后仅在该话题范围内搜索"),
+                "within_topic" to identifierProperty("可选话题名或数字 ID；填写后仅在该话题范围内搜索"),
                 "page" to intProperty("页码，从 1 开始", minimum = 1, default = 1),
                 "raw" to booleanProperty("保留服务端完整字段；默认 false，仅返回便于阅读的常用字段"),
             ),
@@ -202,7 +202,7 @@ internal class McpTools(private val repository: CoolapkRepository) {
         val sort = requestedSort.takeIf { it in SEARCH_SORTS } ?: "default"
         require(category in SEARCH_CATEGORIES) { "不支持的搜索类别：$category" }
         require(feedType in SEARCH_FEED_TYPES) { "不支持的动态类别：$feedType" }
-        val topic = arguments.optionalString("within_topic").orEmpty()
+        val topic = arguments.optionalIdentifier("within_topic").orEmpty()
         val page = arguments.page()
         val topicTitle = if (topic.isBlank()) "" else if (topic.all(Char::isDigit)) {
             when (val result = topicById(topic)) {
